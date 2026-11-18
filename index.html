@@ -454,6 +454,13 @@
               </p>
             </div>
             <button
+              type="button"
+              id="retry-load-btn"
+              class="hide px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+            >
+              Coba lagi
+            </button>
+            <button
               id="logout-btn"
               class="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5 border border-rose-100"
               title="Keluar dari akun"
@@ -796,7 +803,7 @@
                       type="number"
                       min="1"
                       max="10000000000000"
-                      step="1000"
+                      step="1"
                       required
                       placeholder="8000000"
                     />
@@ -875,7 +882,7 @@
                     type="number"
                     min="1"
                     max="10000000000000"
-                    step="1000"
+                    step="1"
                     required
                     placeholder="250000"
                   />
@@ -1277,13 +1284,6 @@
                       Periksa koneksi internet Anda lalu coba lagi. Ini tidak
                       berarti data Anda hilang.
                     </p>
-                    <button
-                      type="button"
-                      id="retry-load-btn"
-                      class="mt-4 px-4 py-2 rounded-xl text-sm font-semibold bg-emerald-600 text-white"
-                    >
-                      Coba lagi
-                    </button>
                   </div>
 
                   <!-- Empty State -->
@@ -1463,6 +1463,59 @@
     <!-- Firebase & Application Logic -->
     <script type="module">
       import { app, auth, db } from "./js/firebase/config.js";
+      import { esc } from "./js/core/utils.js";
+      import { formatRupiah } from "./js/core/utils.js";
+      import { authErrorMessage } from "./js/core/utils.js";
+      import {
+        formatBudgetMonth,
+        formatGoalDate,
+        formatLocalDate,
+      } from "./js/utils/formatters.js";
+      import {
+        calculateBudgetSummary,
+        getBudgetLimits,
+      } from "./js/utils/budget.js";
+      import { getGoalSaved } from "./js/utils/goals.js";
+      import { getSummaryMonthTransactions } from "./js/utils/summary.js";
+      import {
+        updateCategoryOptions as updateCategoryOptionsModule,
+      } from "./js/utils/categories.js";
+      import {
+        buildBudgetRows,
+        renderBudget as renderBudgetModule,
+      } from "./js/renderers/budget.js";
+      import {
+        renderInsights,
+        renderSummaryMetrics,
+        updateDailyExpenseSummary,
+        renderRecent,
+      } from "./js/renderers/dashboard.js";
+      import { renderTransactionRows } from "./js/renderers/transactions.js";
+      import { renderGoals as renderGoalsRenderer } from "./js/renderers/goals.js";
+      import {
+        updateExpenseChart,
+        updateHistoryBarChart,
+        renderPulse,
+      } from "./js/renderers/charts.js";
+      import { ITEMS_PER_PAGE, state } from "./js/core/state.js";
+      import {
+        isFilterActive,
+        getFilteredTransactions,
+        initTransactionFilters,
+        renderPagination,
+        exportTransactionsCsv,
+        resetTransactionForm,
+        editTransaction,
+        openDeleteConfirmation,
+        confirmDeleteTransaction,
+        showUndoToast,
+        startTransactionListener,
+      } from "./js/modules/transactions.js";
+      import { startBudgetListener as startBudgetListenerModule } from "./js/modules/budgets.js";
+      import {
+        clearGoalListeners as clearGoalListenersModule,
+        startGoalListeners as startGoalListenersModule,
+      } from "./js/modules/goals.js";
 
       import {
         createUserWithEmailAndPassword,
@@ -1483,6 +1536,7 @@
         updateDoc,
         doc,
         setDoc,
+        runTransaction,
         serverTimestamp,
         getDocs,
         writeBatch,
@@ -1572,30 +1626,10 @@
       ];
 
       // State Variables
-      let currentUser = null;
-      let unsubscribeFirestore = null;
-      let allTransactions = [];
-      let editingTxId = null;
-      let deletingTxId = null;
+      let deleteModalOwnerUid = null;
+      let deleteModalGeneration = 0;
       let expenseChartInstance = null;
       let historyChartInstance = null;
-
-      // Active Tab State ('transactions' | 'analytics')
-      let activeTab = "transactions";
-
-      // Pagination State
-      let currentPage = 1;
-      const itemsPerPage = 8;
-
-      // Filter State
-      let filters = {
-        search: "",
-        type: "all",
-        category: "all",
-        dateStart: "",
-        dateEnd: "",
-        sort: "date-desc",
-      };
 
       // DOM Elements
       const authScreen = document.getElementById("auth-screen");
@@ -1634,6 +1668,7 @@
 
       // Modal Elements
       const deleteModal = document.getElementById("delete-modal");
+      const deleteModalDetail = document.getElementById("delete-modal-detail");
       const cancelDeleteBtn = document.getElementById("cancel-delete-btn");
       const confirmDeleteBtn = document.getElementById("confirm-delete-btn");
 
@@ -1657,15 +1692,65 @@
       const balancePeriodLabel = document.getElementById(
         "balance-period-label",
       );
-      const todayISO = new Date().toLocaleDateString("en-CA");
-      if (summaryMonthFilter) summaryMonthFilter.value = todayISO.slice(0, 7);
-      if (dailyExpenseDate) dailyExpenseDate.value = todayISO;
+      const todayISO = localDateString();
+      let automaticSummaryMonth = summaryMonthFilter
+        ? todayISO.slice(0, 7)
+        : "";
+      let automaticDailyExpenseDate = dailyExpenseDate ? todayISO : "";
+      let summaryMonthWasChangedManually = false;
+      let dailyExpenseDateWasChangedManually = false;
       if (summaryMonthFilter)
-        summaryMonthFilter.addEventListener("change", () => renderData());
+        summaryMonthFilter.value = automaticSummaryMonth;
       if (dailyExpenseDate)
-        dailyExpenseDate.addEventListener("change", () =>
-          updateDailyExpenseSummary(),
-        );
+        dailyExpenseDate.value = automaticDailyExpenseDate;
+
+      function refreshAutomaticDateFilters(todayDate = localDateString()) {
+        const currentMonth = todayDate.slice(0, 7);
+        let changed = false;
+
+        if (
+          summaryMonthFilter &&
+          !summaryMonthWasChangedManually &&
+          automaticSummaryMonth &&
+          summaryMonthFilter.value === automaticSummaryMonth &&
+          automaticSummaryMonth !== currentMonth
+        ) {
+          summaryMonthFilter.value = currentMonth;
+          automaticSummaryMonth = currentMonth;
+          changed = true;
+        }
+
+        if (
+          dailyExpenseDate &&
+          !dailyExpenseDateWasChangedManually &&
+          automaticDailyExpenseDate &&
+          dailyExpenseDate.value === automaticDailyExpenseDate &&
+          automaticDailyExpenseDate !== todayDate
+        ) {
+          dailyExpenseDate.value = todayDate;
+          automaticDailyExpenseDate = todayDate;
+          changed = true;
+        }
+
+        return changed;
+      }
+
+      if (summaryMonthFilter)
+        summaryMonthFilter.addEventListener("change", (event) => {
+          if (event.isTrusted) summaryMonthWasChangedManually = true;
+          renderData();
+        });
+      if (dailyExpenseDate)
+        dailyExpenseDate.addEventListener("change", (event) => {
+          if (event.isTrusted) dailyExpenseDateWasChangedManually = true;
+          updateDailyExpenseSummary({
+            transactions: state.allTransactions,
+            selectedDate: dailyExpenseDate.value,
+            totalElement: dailyExpenseTotalEl,
+            countElement: dailyExpenseCountEl,
+            formatRupiah,
+          });
+        });
 
       // Privasi nominal: hanya menyamarkan tampilan, tidak mengubah data atau perhitungan.
       const moneyPrivacyButton = document.getElementById(
@@ -1704,7 +1789,36 @@
       const noResultsState = document.getElementById("no-results-state");
       const loadingState = document.getElementById("loading-state");
       const loadErrorState = document.getElementById("load-error-state");
+      const retryLoadBtn = document.getElementById("retry-load-btn");
       const toastContainer = document.getElementById("toast-container");
+
+      let deleteReturnFocus = null;
+      const setDeleteInert = (v) =>
+        document
+          .querySelectorAll(
+            "#app-screen header, #app-screen main, #mx-fab, #mx-bottom-nav",
+          )
+          .forEach((el) => {
+            el.inert = v;
+          });
+      function cleanupDeleteConfirmation(expectedGeneration) {
+        if (
+          expectedGeneration !== undefined &&
+          expectedGeneration !== deleteModalGeneration
+        )
+          return false;
+
+        state.deletingTxId = null;
+        deleteModalOwnerUid = null;
+        deleteModalDetail.textContent = "";
+        confirmDeleteBtn.disabled = false;
+        confirmDeleteBtn.textContent = "Ya, Hapus";
+        deleteReturnFocus = null;
+        setDeleteInert(false);
+        deleteModal.classList.add("hide");
+        deleteModalGeneration += 1;
+        return true;
+      }
 
       // Filter Elements
       const searchInput = document.getElementById("search-input");
@@ -1727,7 +1841,6 @@
       const btnPresetLastMonth = document.getElementById(
         "btn-preset-last-month",
       );
-
       // --- AUTH SWITCHER LOGIC ---
       function switchToLogin() {
         loginForm.classList.remove("hide");
@@ -1803,7 +1916,7 @@
 
       // --- TAB SWITCHING LOGIC ---
       function switchTab(tabName) {
-        activeTab = tabName;
+        state.activeTab = tabName;
         if (tabName === "transactions") {
           tabBtnTransactions.className =
             "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold bg-white text-blue-600 shadow-sm transition-all";
@@ -1862,19 +1975,15 @@
         );
 
       // Category Selection Helper
-      function updateCategoryOptions(type, selectedCategory = "") {
-        txCategorySelect.innerHTML = "";
-        const list = type === "income" ? incomeCategories : expenseCategories;
-        list.forEach((cat) => {
-          const opt = document.createElement("option");
-          opt.value = cat;
-          opt.textContent = cat;
-          if (selectedCategory && selectedCategory === cat) {
-            opt.selected = true;
-          }
-          txCategorySelect.appendChild(opt);
+      const updateCategoryOptions = (type, selectedCategory = "") =>
+        updateCategoryOptionsModule({
+          selectElement: txCategorySelect,
+          type,
+          incomeCategories,
+          expenseCategories,
+          selectedCategory,
+          documentRef: document,
         });
-      }
 
       typeIncomeRadio.addEventListener("change", () =>
         updateCategoryOptions("income"),
@@ -1884,25 +1993,13 @@
       );
 
       const setTodayLocalDate = () => {
-        const today = new Date();
-        const year = today.getFullYear();
-        const month = String(today.getMonth() + 1).padStart(2, "0");
-        const day = String(today.getDate()).padStart(2, "0");
-        txDateInput.value = `${year}-${month}-${day}`;
+        txDateInput.value = formatLocalDate(new Date());
       };
 
       setTodayLocalDate();
       updateCategoryOptions("expense");
 
-      // Formatters & Toasts
-      const formatRupiah = (number) => {
-        return new Intl.NumberFormat("id-ID", {
-          style: "currency",
-          currency: "IDR",
-          minimumFractionDigits: 0,
-        }).format(number);
-      };
-
+      // Toasts
       // Label sumbu ringkas: 1,5 jt / 750 rb (dipakai semua grafik batang)
       const axisRupiah = (v) =>
         v >= 1e6
@@ -1943,21 +2040,21 @@
         }, 3000);
       };
 
-      const resetForm = () => {
-        editingTxId = null;
-        txForm.reset();
-        setTodayLocalDate();
-        typeExpenseRadio.checked = true;
-        updateCategoryOptions("expense");
-        formTitle.innerHTML =
-          '<i class="fa-solid fa-pen-to-square text-blue-600"></i> <span>Tambah Transaksi</span>';
-        submitTxBtn.innerHTML =
-          '<i class="fa-solid fa-floppy-disk"></i> Simpan Transaksi';
-        cancelEditBtn.classList.add("hide");
-        window.mxCloseSheet?.();
-      };
-
-      cancelEditBtn.addEventListener("click", resetForm);
+      cancelEditBtn.addEventListener("click", () =>
+        resetTransactionForm({
+          setEditingTxId: (value) => {
+            state.editingTxId = value;
+          },
+          form: txForm,
+          setTodayLocalDate,
+          expenseTypeRadio: typeExpenseRadio,
+          updateCategoryOptions,
+          formTitle,
+          submitButton: submitTxBtn,
+          cancelEditButton: cancelEditBtn,
+          closeSheet: () => window.mxCloseSheet?.(),
+        }),
+      );
 
       // --- AUTHENTICATION EVENTS ---
       loginForm.addEventListener("submit", async (e) => {
@@ -2002,13 +2099,14 @@
         }
       });
 
-      document
-        .getElementById("retry-load-btn")
-        ?.addEventListener("click", () => {
-          if (!currentUser) return;
-          startDataListener(currentUser.uid);
-          startBudgetListener(currentUser.uid);
-        });
+      retryLoadBtn?.addEventListener("click", () => {
+        const uid = state.currentUser?.uid;
+        if (!uid) return;
+        retryLoadBtn.classList.add("hide");
+        startDataListener(uid);
+        startBudgetListener(uid);
+        startGoalsListener(uid);
+      });
 
       logoutBtn.addEventListener("click", async () => {
         try {
@@ -2019,9 +2117,52 @@
         }
       });
 
+      function resetAccountScopedForms() {
+        resetTransactionForm({
+          setEditingTxId: (value) => {
+            state.editingTxId = value;
+          },
+          form: txForm,
+          setTodayLocalDate,
+          expenseTypeRadio: typeExpenseRadio,
+          updateCategoryOptions,
+          formTitle,
+          submitButton: submitTxBtn,
+          cancelEditButton: cancelEditBtn,
+          closeSheet: () => window.mxCloseSheet?.(),
+        });
+        resetGoalForm();
+        closeContributionModal();
+
+        document.getElementById("goal-contribution-form").reset();
+        document.getElementById("contribution-goal-id").value = "";
+        document.getElementById("contribution-edit-id").value = "";
+        document.getElementById("contribution-amount").value = "";
+        document.getElementById("contribution-date").value =
+          localDateString();
+        document.getElementById("contribution-note").value = "";
+        document.getElementById("goal-contribution-title").textContent =
+          "Tambah kontribusi";
+        document.getElementById("goal-contribution-submit").textContent =
+          "Simpan kontribusi";
+      }
+
       onAuthStateChanged(auth, (user) => {
+        const previousUid = state.currentUser?.uid || null;
+        const nextUid = user?.uid || null;
+        const identityChanged = previousUid !== nextUid;
+        if (identityChanged) {
+          budgetSaveSessionGeneration += 1;
+          resetBudgetMonthForAccountChange();
+          resetBudgetInputsForAccountChange();
+        }
+        if (!user || identityChanged) cleanupDeleteConfirmation();
+        if (previousUid && (!user || identityChanged))
+          resetAccountScopedForms();
+
         if (user) {
-          currentUser = user;
+          state.currentUser = user;
+          retryLoadBtn.classList.add("hide");
           authScreen.classList.add("hide");
           appScreen.classList.remove("hide");
           userEmailDisplay.textContent =
@@ -2030,15 +2171,15 @@
           startBudgetListener(user.uid);
           startGoalsListener(user.uid);
         } else {
-          currentUser = null;
+          state.currentUser = null;
+          retryLoadBtn.classList.add("hide");
           appScreen.classList.add("hide");
           authScreen.classList.remove("hide");
-          if (unsubscribeFirestore) unsubscribeFirestore();
-          if (unsubscribeBudgets) unsubscribeBudgets();
+          if (state.unsubscribeFirestore) state.unsubscribeFirestore();
+          if (state.unsubscribeBudgets) state.unsubscribeBudgets();
           clearGoalListeners();
-          budgets = {};
-          allTransactions = [];
-          resetForm();
+          state.budgets = {};
+          state.allTransactions = [];
           renderData();
         }
       });
@@ -2051,64 +2192,39 @@
 
       // --- FIRESTORE DATABASE LOGIC ---
       function startDataListener(userId) {
-        const collectionRef = collection(
+        return startTransactionListener(userId, {
           db,
-          "artifacts",
           appId,
-          "users",
-          userId,
-          "transactions",
-        );
-
-        // Mulai bersih: batalkan listener lama, buang data pengguna sebelumnya, tampilkan loading
-        if (unsubscribeFirestore) unsubscribeFirestore();
-        allTransactions = [];
-        budgets = {};
-        renderData();
-        emptyState.classList.add("hide");
-        loadErrorState.classList.add("hide");
-        loadingState.classList.remove("hide");
-
-        unsubscribeFirestore = onSnapshot(
-          collectionRef,
-          (snapshot) => {
-            loadingState.classList.add("hide");
-            loadErrorState.classList.add("hide");
-
-            allTransactions = snapshot.docs.map((doc) => ({
-              id: doc.id,
-              ...doc.data(),
-            }));
-
-            allTransactions.sort((a, b) => {
-              const dateA = new Date(a.date + "T00:00:00").getTime();
-              const dateB = new Date(b.date + "T00:00:00").getTime();
-              if (dateA === dateB)
-                return (
-                  (b.createdAt?.toMillis() || 0) -
-                  (a.createdAt?.toMillis() || 0)
-                );
-              return dateB - dateA;
-            });
-
-            renderData();
+          collection,
+          onSnapshot,
+          setAllTransactions: (transactions) => {
+            state.allTransactions = transactions;
           },
-          (error) => {
-            console.error("Firestore Error:", error);
-            showToast("Gagal memuat data.", "error");
-            loadingState.classList.add("hide");
-            emptyState.classList.add("hide");
-            noResultsState.classList.add("hide");
-            txListEl.classList.add("hide");
-            loadErrorState.classList.remove("hide");
-            loadErrorState.scrollIntoView({ block: "nearest" });
+          setBudgets: (value) => {
+            state.budgets = value;
           },
-        );
+          getUnsubscribe: () => state.unsubscribeFirestore,
+          setUnsubscribe: (unsubscribe) => {
+            state.unsubscribeFirestore = unsubscribe;
+          },
+          renderData,
+          elements: {
+            emptyState,
+            loadErrorState,
+            loadingState,
+            noResultsState,
+            txList: txListEl,
+          },
+          showToast,
+          logError: (message, error) => console.error(message, error),
+          showRetryButton: () => retryLoadBtn.classList.remove("hide"),
+        });
       }
 
       txForm.addEventListener("submit", async (e) => {
         e.preventDefault();
-        if (!currentUser) return;
+        const ownerUid = state.currentUser?.uid;
+        if (!ownerUid) return;
 
         const type = document.querySelector(
           'input[name="tx-type"]:checked',
@@ -2136,15 +2252,15 @@
         btn.disabled = true;
 
         try {
-          if (editingTxId) {
+          if (state.editingTxId) {
             const docRef = doc(
               db,
               "artifacts",
               appId,
               "users",
-              currentUser.uid,
+              ownerUid,
               "transactions",
-              editingTxId,
+              state.editingTxId,
             );
             await updateDoc(docRef, {
               type,
@@ -2153,15 +2269,29 @@
               description: desc,
               date,
             });
-            showToast("Transaksi diperbarui!", "success");
-            resetForm();
+            if (state.currentUser?.uid === ownerUid) {
+              showToast("Transaksi diperbarui!", "success");
+              resetTransactionForm({
+                setEditingTxId: (value) => {
+                  state.editingTxId = value;
+                },
+                form: txForm,
+                setTodayLocalDate,
+                expenseTypeRadio: typeExpenseRadio,
+                updateCategoryOptions,
+                formTitle,
+                submitButton: submitTxBtn,
+                cancelEditButton: cancelEditBtn,
+                closeSheet: () => window.mxCloseSheet?.(),
+              });
+            }
           } else {
             const collectionRef = collection(
               db,
               "artifacts",
               appId,
               "users",
-              currentUser.uid,
+              ownerUid,
               "transactions",
             );
             await addDoc(collectionRef, {
@@ -2172,67 +2302,93 @@
               date,
               createdAt: serverTimestamp(),
             });
-            showToast("Transaksi ditambahkan!", "success");
-            resetForm();
+            if (state.currentUser?.uid === ownerUid) {
+              showToast("Transaksi ditambahkan!", "success");
+              resetTransactionForm({
+                setEditingTxId: (value) => {
+                  state.editingTxId = value;
+                },
+                form: txForm,
+                setTodayLocalDate,
+                expenseTypeRadio: typeExpenseRadio,
+                updateCategoryOptions,
+                formTitle,
+                submitButton: submitTxBtn,
+                cancelEditButton: cancelEditBtn,
+                closeSheet: () => window.mxCloseSheet?.(),
+              });
+            }
           }
         } catch (error) {
           console.error("Save Error:", error);
-          showToast("Gagal menyimpan transaksi.", "error");
+          if (state.currentUser?.uid === ownerUid)
+            showToast("Gagal menyimpan transaksi.", "error");
         } finally {
-          btn.innerHTML = origHTML;
+          if (state.currentUser?.uid === ownerUid) btn.innerHTML = origHTML;
           btn.disabled = false;
         }
       });
 
-      window.editTransaction = (docId) => {
-        const tx = allTransactions.find((t) => t.id === docId);
-        if (!tx) return;
-
-        editingTxId = docId;
-        if (tx.type === "income") {
-          typeIncomeRadio.checked = true;
-          updateCategoryOptions("income", tx.category);
-        } else {
-          typeExpenseRadio.checked = true;
-          updateCategoryOptions("expense", tx.category);
-        }
-
-        document.getElementById("tx-amount").value = tx.amount;
-        document.getElementById("tx-desc").value = tx.description;
-        document.getElementById("tx-date").value = tx.date;
-
-        formTitle.innerHTML =
-          '<i class="fa-solid fa-pen text-blue-600"></i> <span>Edit Transaksi</span>';
-        submitTxBtn.innerHTML =
-          '<i class="fa-solid fa-rotate"></i> Perbarui Transaksi';
-        cancelEditBtn.classList.remove("hide");
-        window.mxOpenSheet?.();
-
-        if (activeTab !== "transactions") setView("home");
-        txForm.scrollIntoView({ behavior: "smooth", block: "center" });
-      };
+      window.editTransaction = (docId) =>
+        editTransaction(docId, {
+          allTransactions: state.allTransactions,
+          setEditingTxId: (value) => {
+            state.editingTxId = value;
+          },
+          typeIncomeRadio,
+          typeExpenseRadio,
+          updateCategoryOptions,
+          amountInput: document.getElementById("tx-amount"),
+          descriptionInput: document.getElementById("tx-desc"),
+          dateInput: txDateInput,
+          formTitle,
+          submitButton: submitTxBtn,
+          cancelEditButton: cancelEditBtn,
+          openSheet: () => window.mxOpenSheet?.(),
+          activeTab: state.activeTab,
+          setView,
+          form: txForm,
+        });
 
       window.deleteTransaction = (docId) => {
-        deletingTxId = docId;
-        const tx = allTransactions.find((t) => t.id === docId);
-        document.getElementById("delete-modal-detail").textContent = tx
-          ? `${tx.description} · ${formatRupiah(tx.amount)}`
-          : "";
-        deleteReturnFocus = document.activeElement;
-        setDeleteInert(true);
-        deleteModal.classList.remove("hide");
-        cancelDeleteBtn.focus();
-      };
-      // Latar tidak bisa difokus selama modal terbuka; fokus kembali ke pemicu saat ditutup
-      let deleteReturnFocus = null;
-      const setDeleteInert = (v) =>
-        document
-          .querySelectorAll(
-            "#app-screen header, #app-screen main, #mx-fab, #mx-bottom-nav",
-          )
-          .forEach((el) => {
-            el.inert = v;
+        let modalGeneration;
+        try {
+          const ownerUid = state.currentUser?.uid;
+          const tx = ownerUid && docId
+            ? state.allTransactions.find((item) => item.id === docId)
+            : null;
+          if (!ownerUid || !tx) {
+            cleanupDeleteConfirmation();
+            return;
+          }
+
+          modalGeneration = ++deleteModalGeneration;
+          deleteModalOwnerUid = ownerUid;
+          if (state.currentUser?.uid !== ownerUid)
+            throw new Error("Sesi berubah saat membuka konfirmasi hapus");
+
+          openDeleteConfirmation(docId, {
+            allTransactions: state.allTransactions,
+            setDeletingTxId: (value) => {
+              state.deletingTxId = value;
+            },
+            detailElement: deleteModalDetail,
+            formatRupiah,
+            activeElement: document.activeElement,
+            setDeleteReturnFocus: (element) => {
+              deleteReturnFocus = element;
+            },
+            setDeleteInert,
+            deleteModal,
+            cancelDeleteButton: cancelDeleteBtn,
           });
+        } catch {
+          if (modalGeneration === undefined) cleanupDeleteConfirmation();
+          else cleanupDeleteConfirmation(modalGeneration);
+        }
+      };
+
+      // Latar tidak bisa difokus selama modal terbuka; fokus kembali ke pemicu saat ditutup
       new MutationObserver(() => {
         if (!deleteModal.classList.contains("hide")) return;
         setDeleteInert(false);
@@ -2249,590 +2405,95 @@
           cancelDeleteBtn.click();
       });
 
-      cancelDeleteBtn.addEventListener("click", () => {
-        deletingTxId = null;
-        deleteModal.classList.add("hide");
-      });
+      cancelDeleteBtn.addEventListener("click", () =>
+        cleanupDeleteConfirmation(),
+      );
 
-      confirmDeleteBtn.addEventListener("click", async () => {
-        if (!deletingTxId || !currentUser) return;
-
-        confirmDeleteBtn.disabled = true;
-        confirmDeleteBtn.innerHTML =
-          '<i class="fa-solid fa-spinner fa-spin"></i> Menghapus...';
-
-        try {
-          const docRef = doc(
-            db,
-            "artifacts",
-            appId,
-            "users",
-            currentUser.uid,
-            "transactions",
-            deletingTxId,
-          );
-          const removed = allTransactions.find((t) => t.id === deletingTxId);
-          await deleteDoc(docRef);
-          if (editingTxId === deletingTxId) resetForm();
-          showUndoToast(removed);
-        } catch (error) {
-          console.error("Delete Error:", error);
-          showToast("Gagal menghapus transaksi.", "error");
-        } finally {
-          confirmDeleteBtn.disabled = false;
-          confirmDeleteBtn.textContent = "Ya, Hapus";
-          deletingTxId = null;
-          deleteModal.classList.add("hide");
-        }
-      });
+      confirmDeleteBtn.addEventListener("click", () =>
+        confirmDeleteTransaction({
+          getDeletingTxId: () => state.deletingTxId,
+          getDeleteModalOwnerUid: () => deleteModalOwnerUid,
+          getDeleteModalGeneration: () => deleteModalGeneration,
+          cleanupDeleteConfirmation,
+          getCurrentUser: () => state.currentUser,
+          getEditingTxId: () => state.editingTxId,
+          getAllTransactions: () => state.allTransactions,
+          db,
+          appId,
+          doc,
+          deleteDoc,
+          confirmButton: confirmDeleteBtn,
+          resetTransactionForm,
+          resetFormDependencies: {
+            setEditingTxId: (value) => {
+              state.editingTxId = value;
+            },
+            form: txForm,
+            setTodayLocalDate,
+            expenseTypeRadio: typeExpenseRadio,
+            updateCategoryOptions,
+            formTitle,
+            submitButton: submitTxBtn,
+            cancelEditButton: cancelEditBtn,
+            closeSheet: () => window.mxCloseSheet?.(),
+          },
+          showUndoToast: (tx, ownerUid) =>
+            showUndoToast(tx, {
+              ownerUid,
+              getCurrentUser: () => state.currentUser,
+              documentRef: document,
+              toastContainer,
+              setTimeoutFn: setTimeout,
+              clearTimeoutFn: clearTimeout,
+              setDoc,
+              doc,
+              db,
+              appId,
+              showToast,
+              logError: (message, error) => console.error(message, error),
+            }),
+          showToast,
+          logError: (message, error) => console.error(message, error),
+        }),
+      );
 
       // --- FILTERS & SEARCH ---
-      function isFilterActive() {
-        return (
-          filters.search !== "" ||
-          filters.type !== "all" ||
-          filters.category !== "all" ||
-          filters.dateStart !== "" ||
-          filters.dateEnd !== ""
-        );
-      }
-
-      function getFilteredTransactions() {
-        let result = allTransactions.filter((tx) => {
-          if (filters.type !== "all" && tx.type !== filters.type) return false;
-          if (filters.category !== "all" && tx.category !== filters.category)
-            return false;
-          if (
-            filters.search &&
-            !(tx.description || "").toLowerCase().includes(filters.search)
-          )
-            return false;
-          if (filters.dateStart && tx.date < filters.dateStart) return false;
-          if (filters.dateEnd && tx.date > filters.dateEnd) return false;
-          return true;
-        });
-
-        result.sort((a, b) => {
-          const timeA = new Date(a.date + "T00:00:00").getTime();
-          const timeB = new Date(b.date + "T00:00:00").getTime();
-
-          switch (filters.sort) {
-            case "date-asc":
-              return timeA - timeB;
-            case "amount-desc":
-              return b.amount - a.amount;
-            case "amount-asc":
-              return a.amount - b.amount;
-            case "date-desc":
-            default:
-              return timeB - timeA;
-          }
-        });
-
-        return result;
-      }
-
-      function setActivePresetButton(activeBtn) {
-        const presetBtns = [
+      initTransactionFilters({
+        getFilters: () => state.filters,
+        setCurrentPage: (page) => {
+          state.currentPage = page;
+        },
+        elements: {
+          searchInput,
+          clearSearchBtn,
+          filterTypeSelect,
+          filterCategorySelect,
+          filterDateStart,
+          filterDateEnd,
+          sortOrderSelect,
           btnPresetAll,
           btnPresetToday,
           btnPreset7Days,
           btnPresetThisMonth,
           btnPresetLastMonth,
-        ];
-        presetBtns.forEach((btn) => {
-          if (btn) {
-            btn.classList.remove(
-              "bg-white",
-              "text-blue-600",
-              "shadow-sm",
-              "font-semibold",
-            );
-            btn.classList.add("text-slate-600", "hover:bg-white/60");
-          }
-        });
-        if (activeBtn) {
-          activeBtn.classList.remove("text-slate-600", "hover:bg-white/60");
-          activeBtn.classList.add(
-            "bg-white",
-            "text-blue-600",
-            "shadow-sm",
-            "font-semibold",
-          );
-        }
-      }
-
-      function resetFilters() {
-        filters = {
-          search: "",
-          type: "all",
-          category: "all",
-          dateStart: "",
-          dateEnd: "",
-          sort: "date-desc",
-        };
-        currentPage = 1;
-        searchInput.value = "";
-        filterTypeSelect.value = "all";
-        filterCategorySelect.value = "all";
-        filterDateStart.value = "";
-        filterDateEnd.value = "";
-        sortOrderSelect.value = "date-desc";
-        clearSearchBtn.classList.add("hide");
-        setActivePresetButton(btnPresetAll);
-        renderData();
-      }
-
-      function setPresetDate(type) {
-        const today = new Date();
-        let startDate, endDate;
-
-        if (type === "today") {
-          startDate = endDate = today;
-        } else if (type === "7days") {
-          endDate = today;
-          startDate = new Date();
-          startDate.setDate(today.getDate() - 6); // 7 hari kalender termasuk hari ini
-        } else if (type === "thisMonth") {
-          startDate = new Date(today.getFullYear(), today.getMonth(), 1);
-          endDate = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-        } else if (type === "lastMonth") {
-          startDate = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-          endDate = new Date(today.getFullYear(), today.getMonth(), 0);
-        }
-
-        const formatDateStr = (d) => {
-          const year = d.getFullYear();
-          const month = String(d.getMonth() + 1).padStart(2, "0");
-          const day = String(d.getDate()).padStart(2, "0");
-          return `${year}-${month}-${day}`;
-        };
-
-        const sStr = formatDateStr(startDate);
-        const eStr = formatDateStr(endDate);
-
-        filterDateStart.value = sStr;
-        filterDateEnd.value = eStr;
-        filters.dateStart = sStr;
-        filters.dateEnd = eStr;
-        currentPage = 1;
-        renderData();
-      }
-
-      btnPresetAll.addEventListener("click", () => {
-        filterDateStart.value = "";
-        filterDateEnd.value = "";
-        filters.dateStart = "";
-        filters.dateEnd = "";
-        setActivePresetButton(btnPresetAll);
-        currentPage = 1;
-        renderData();
+          resetFilterBtn,
+          noResultsResetBtn,
+        },
+        renderData,
       });
-
-      btnPresetToday.addEventListener("click", () => {
-        setPresetDate("today");
-        setActivePresetButton(btnPresetToday);
-      });
-      btnPreset7Days.addEventListener("click", () => {
-        setPresetDate("7days");
-        setActivePresetButton(btnPreset7Days);
-      });
-      btnPresetThisMonth.addEventListener("click", () => {
-        setPresetDate("thisMonth");
-        setActivePresetButton(btnPresetThisMonth);
-      });
-      btnPresetLastMonth.addEventListener("click", () => {
-        setPresetDate("lastMonth");
-        setActivePresetButton(btnPresetLastMonth);
-      });
-
-      searchInput.addEventListener("input", () => {
-        filters.search = searchInput.value.trim().toLowerCase();
-        clearSearchBtn.classList.toggle("hide", filters.search === "");
-        currentPage = 1;
-        renderData();
-      });
-
-      clearSearchBtn.addEventListener("click", () => {
-        searchInput.value = "";
-        filters.search = "";
-        clearSearchBtn.classList.add("hide");
-        currentPage = 1;
-        renderData();
-      });
-
-      filterTypeSelect.addEventListener("change", () => {
-        filters.type = filterTypeSelect.value;
-        currentPage = 1;
-        renderData();
-      });
-      filterCategorySelect.addEventListener("change", () => {
-        filters.category = filterCategorySelect.value;
-        currentPage = 1;
-        renderData();
-      });
-      filterDateStart.addEventListener("change", () => {
-        filters.dateStart = filterDateStart.value;
-        setActivePresetButton(null);
-        currentPage = 1;
-        renderData();
-      });
-      filterDateEnd.addEventListener("change", () => {
-        filters.dateEnd = filterDateEnd.value;
-        setActivePresetButton(null);
-        currentPage = 1;
-        renderData();
-      });
-      sortOrderSelect.addEventListener("change", () => {
-        filters.sort = sortOrderSelect.value;
-        currentPage = 1;
-        renderData();
-      });
-
-      resetFilterBtn.addEventListener("click", resetFilters);
-      noResultsResetBtn.addEventListener("click", resetFilters);
-
-      // --- PAGINATION RENDER ---
-      function renderPagination(totalItems) {
-        const container = document.getElementById("pagination-container");
-        const info = document.getElementById("pagination-info");
-        const buttons = document.getElementById("pagination-buttons");
-
-        if (totalItems === 0) {
-          container.classList.add("hide");
-          return;
-        }
-
-        container.classList.remove("hide");
-
-        const totalPages = Math.ceil(totalItems / itemsPerPage) || 1;
-        if (currentPage > totalPages) currentPage = totalPages;
-
-        const startIdx = (currentPage - 1) * itemsPerPage + 1;
-        const endIdx = Math.min(currentPage * itemsPerPage, totalItems);
-
-        info.innerHTML = `Menampilkan <span class="font-semibold text-slate-700">${startIdx} - ${endIdx}</span> dari <span class="font-semibold text-slate-700">${totalItems}</span> transaksi`;
-
-        buttons.innerHTML = "";
-
-        // Prev Button
-        const prevBtn = document.createElement("button");
-        prevBtn.type = "button";
-        prevBtn.disabled = currentPage === 1;
-        prevBtn.className =
-          "p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-white disabled:opacity-40 disabled:hover:bg-transparent transition text-xs";
-        prevBtn.innerHTML = '<i class="fa-solid fa-chevron-left"></i>';
-        prevBtn.onclick = () => {
-          if (currentPage > 1) {
-            currentPage--;
-            renderData();
-          }
-        };
-        buttons.appendChild(prevBtn);
-
-        // Page Numbers
-        for (let i = 1; i <= totalPages; i++) {
-          const pageBtn = document.createElement("button");
-          pageBtn.type = "button";
-          pageBtn.className =
-            i === currentPage
-              ? "w-8 h-8 rounded-lg bg-blue-600 text-white font-semibold text-xs transition"
-              : "w-8 h-8 rounded-lg border border-slate-200 text-slate-600 hover:bg-white font-semibold text-xs transition";
-          pageBtn.textContent = i;
-          pageBtn.onclick = () => {
-            currentPage = i;
-            renderData();
-          };
-          buttons.appendChild(pageBtn);
-        }
-
-        // Next Button
-        const nextBtn = document.createElement("button");
-        nextBtn.type = "button";
-        nextBtn.disabled = currentPage === totalPages;
-        nextBtn.className =
-          "p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-white disabled:opacity-40 disabled:hover:bg-transparent transition text-xs";
-        nextBtn.innerHTML = '<i class="fa-solid fa-chevron-right"></i>';
-        nextBtn.onclick = () => {
-          if (currentPage < totalPages) {
-            currentPage++;
-            renderData();
-          }
-        };
-        buttons.appendChild(nextBtn);
-      }
 
       // --- CHARTS & ANALYTICS RENDERING ---
-      function updateExpenseChart(transactions) {
-        const ctx = document.getElementById("expenseChart").getContext("2d");
-        const emptyChartEl = document.getElementById("chart-empty-state");
-
-        const categoryTotals = {};
-        transactions.forEach((tx) => {
-          if (tx.type === "expense") {
-            const cat = tx.category || "Lainnya";
-            categoryTotals[cat] = (categoryTotals[cat] || 0) + tx.amount;
-          }
-        });
-
-        const labels = Object.keys(categoryTotals);
-        const data = Object.values(categoryTotals);
-
-        if (labels.length === 0 || data.every((val) => val === 0)) {
-          emptyChartEl.classList.remove("hide");
-          if (expenseChartInstance) {
-            expenseChartInstance.destroy();
-            expenseChartInstance = null;
-          }
-          return;
-        }
-
-        emptyChartEl.classList.add("hide");
-
-        const backgroundColors = labels.map(
-          (cat) => categoryConfig[cat]?.color || "#64748b",
-        );
-
-        if (expenseChartInstance) {
-          expenseChartInstance.data.labels = labels;
-          expenseChartInstance.data.datasets[0].data = data;
-          expenseChartInstance.data.datasets[0].backgroundColor =
-            backgroundColors;
-          expenseChartInstance.update();
-        } else {
-          expenseChartInstance = new Chart(ctx, {
-            type: "doughnut",
-            data: {
-              labels: labels,
-              datasets: [
-                {
-                  data: data,
-                  backgroundColor: backgroundColors,
-                  borderWidth: 2,
-                  borderColor: "#111a14",
-                },
-              ],
-            },
-            options: {
-              responsive: true,
-              maintainAspectRatio: false,
-              plugins: {
-                legend: {
-                  position: "bottom",
-                  labels: {
-                    boxWidth: 10,
-                    padding: 12,
-                    font: { family: "Inter", size: 11 },
-                  },
-                },
-                tooltip: {
-                  callbacks: {
-                    label: function (context) {
-                      const val = context.raw || 0;
-                      return ` ${context.label}: ${formatRupiah(val)}`;
-                    },
-                  },
-                },
-              },
-              cutout: "65%",
-            },
-          });
-        }
-      }
-
-      function updateHistoryBarChart(transactions) {
-        const ctx = document.getElementById("historyBarChart");
-        if (!ctx) return;
-
-        // Pemasukan dan pengeluaran dijumlah terpisah; kategori "Lainnya" ada di keduanya.
-        const totals = { income: {}, expense: {} };
-        transactions.forEach((tx) => {
-          const bucket = totals[tx.type];
-          if (!bucket) return;
-          const cat = tx.category || "Lainnya";
-          bucket[cat] = (bucket[cat] || 0) + (Number(tx.amount) || 0);
-        });
-        const labels = [
-          ...new Set([
-            ...Object.keys(totals.income),
-            ...Object.keys(totals.expense),
-          ]),
-        ];
-
-        // Tinggi mengikuti jumlah kategori agar label panjang tidak bertabrakan
-        const box = ctx.parentElement;
-        const narrow = (box?.clientWidth || 600) < 520;
-        if (box)
-          box.style.height = Math.max(280, labels.length * 52 + 70) + "px";
-
-        if (historyChartInstance) {
-          historyChartInstance.destroy();
-        }
-
-        historyChartInstance = new Chart(ctx, {
-          type: "bar",
-          data: {
-            labels: labels,
-            datasets: [
-              {
-                label: "Pemasukan",
-                data: labels.map((c) => totals.income[c] || 0),
-                backgroundColor: "#70B98A",
-                borderRadius: 6,
-              },
-              {
-                label: "Pengeluaran",
-                data: labels.map((c) => totals.expense[c] || 0),
-                backgroundColor: "#E17D82",
-                borderRadius: 6,
-              },
-            ],
-          },
-          options: {
-            indexAxis: "y",
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-              legend: {
-                position: "bottom",
-                labels: { boxWidth: 10, padding: 12, font: { size: 11 } },
-              },
-              tooltip: {
-                callbacks: {
-                  label: (context) =>
-                    ` ${context.dataset.label}: ${formatRupiah(context.raw)}`,
-                },
-              },
-            },
-            scales: {
-              x: {
-                beginAtZero: true,
-                ticks: { callback: axisRupiah },
-                grid: { color: "rgba(190,220,198,.10)" },
-              },
-              y: {
-                grid: { display: false },
-                ticks: {
-                  callback(v) {
-                    const l = String(this.getLabelForValue(v));
-                    if (!narrow || l.length <= 12) return l;
-                    const i = l.indexOf(" & ");
-                    if (i > 0) return [l.slice(0, i) + " &", l.slice(i + 3)];
-                    const sp = l.lastIndexOf(" ", Math.ceil(l.length / 2) + 3);
-                    return sp > 0 ? [l.slice(0, sp), l.slice(sp + 1)] : l;
-                  },
-                },
-              },
-            },
-          },
-        });
-      }
-
-      function renderInsights(totalIncome, totalExpense, transactions) {
-        const container = document.getElementById(
-          "analytics-insights-container",
-        );
-        if (!container) return;
-
-        let savingsRatio =
-          totalIncome > 0
-            ? ((totalIncome - totalExpense) / totalIncome) * 100
-            : 0;
-        if (savingsRatio < 0) savingsRatio = 0;
-
-        const expenseCategoryTotals = {};
-        transactions.forEach((tx) => {
-          if (tx.type === "expense") {
-            const cat = tx.category || "Lainnya";
-            expenseCategoryTotals[cat] =
-              (expenseCategoryTotals[cat] || 0) + tx.amount;
-          }
-        });
-
-        let topExpenseCategory = "Belum Ada";
-        let maxExpenseAmount = 0;
-        Object.keys(expenseCategoryTotals).forEach((cat) => {
-          if (expenseCategoryTotals[cat] > maxExpenseAmount) {
-            maxExpenseAmount = expenseCategoryTotals[cat];
-            topExpenseCategory = cat;
-          }
-        });
-
-        container.innerHTML = `
-          <!-- Insight 1: Savings Ratio -->
-          <div class="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-start gap-3">
-            <div class="w-10 h-10 rounded-lg ${savingsRatio >= 20 ? "bg-emerald-100 text-emerald-600" : "bg-amber-100 text-amber-600"} flex items-center justify-center text-lg shrink-0">
-              <i class="fa-solid fa-piggy-bank"></i>
-            </div>
-            <div>
-              <p class="text-xs text-slate-500 font-medium">Rasio Tabungan / Sisa</p>
-              <h4 class="text-lg font-bold text-slate-800">${savingsRatio.toFixed(1)}%</h4>
-              <p class="text-[11px] text-slate-500 mt-1">
-                ${savingsRatio >= 20 ? "Bagus! Anda berhasil menyisihkan >20% dari pemasukan." : "Usahakan menjaga rasio sisa dana minimal 20%."}
-              </p>
-            </div>
-          </div>
-
-          <!-- Insight 2: Highest Expense Category -->
-          <div class="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-start gap-3">
-            <div class="w-10 h-10 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center text-lg shrink-0">
-              <i class="fa-solid fa-fire"></i>
-            </div>
-            <div>
-              <p class="text-xs text-slate-500 font-medium">Pengeluaran Terbesar</p>
-              <h4 class="text-lg font-bold text-slate-800 truncate">${esc(topExpenseCategory)}</h4>
-              <p class="text-[11px] text-slate-500 mt-1">
-                Total ${formatRupiah(maxExpenseAmount)} telah dialokasikan ke kategori ini.
-              </p>
-            </div>
-          </div>
-
-          <!-- Insight 3: Financial Recommendation -->
-          <div class="p-4 rounded-xl bg-slate-50 border border-slate-100 flex items-start gap-3">
-            <div class="w-10 h-10 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center text-lg shrink-0">
-              <i class="fa-solid fa-compass"></i>
-            </div>
-            <div>
-              <p class="text-xs text-slate-500 font-medium">Status Arus Kas</p>
-              <h4 class="text-lg font-bold ${totalIncome >= totalExpense ? "text-emerald-600" : "text-rose-600"}">
-                ${totalIncome >= totalExpense ? "Surplus (Sehat)" : "Defisit (Perlu Evaluasi)"}
-              </h4>
-              <p class="text-[11px] text-slate-500 mt-1">
-                ${totalIncome >= totalExpense ? "Pemasukan Anda mencukupi seluruh kebutuhan." : "Pengeluaran Anda melebihi pemasukan yang ada."}
-              </p>
-            </div>
-          </div>
-        `;
-      }
-
-      function getSummaryMonthTransactions() {
-        const month =
-          summaryMonthFilter?.value || new Date().toISOString().slice(0, 7);
-        return allTransactions.filter(
-          (tx) => (tx.date || "").slice(0, 7) === month,
-        );
-      }
-
-      function updateDailyExpenseSummary() {
-        if (!dailyExpenseDate || !dailyExpenseTotalEl || !dailyExpenseCountEl)
-          return;
-        const selectedDate = dailyExpenseDate.value;
-        const dailyExpenses = allTransactions.filter(
-          (tx) => tx.type === "expense" && tx.date === selectedDate,
-        );
-        const total = dailyExpenses.reduce(
-          (sum, tx) => sum + (Number(tx.amount) || 0),
-          0,
-        );
-        dailyExpenseTotalEl.textContent = formatRupiah(total);
-        dailyExpenseCountEl.textContent = `${dailyExpenses.length} transaksi pengeluaran`;
-      }
-
       // --- RENDER MAIN DATA ---
       function renderData() {
+        const renderTodayISO = localDateString();
+        refreshAutomaticDateFilters(renderTodayISO);
         let totalIncome = 0;
         let totalExpense = 0;
-        const summaryTransactions = getSummaryMonthTransactions();
+        const summaryTransactions = getSummaryMonthTransactions(
+          state.allTransactions,
+          summaryMonthFilter?.value,
+          new Date().toISOString().slice(0, 7),
+        );
 
         summaryTransactions.forEach((tx) => {
           if (tx.type === "income") totalIncome += Number(tx.amount) || 0;
@@ -2841,7 +2502,7 @@
 
         const balance = totalIncome - totalExpense;
         // Saldo keseluruhan selalu dihitung dari seluruh transaksi, tidak terpengaruh filter bulan.
-        const allTimeBalance = allTransactions.reduce((sum, tx) => {
+        const allTimeBalance = state.allTransactions.reduce((sum, tx) => {
           const amount = Number(tx.amount) || 0;
           return (
             sum +
@@ -2852,298 +2513,205 @@
                 : 0)
           );
         }, 0);
-        if (totalBalanceAllTimeEl)
-          totalBalanceAllTimeEl.textContent = formatRupiah(allTimeBalance);
-        totalBalanceEl.textContent = formatRupiah(balance);
-        totalIncomeEl.textContent = formatRupiah(totalIncome);
-        totalExpenseEl.textContent = formatRupiah(totalExpense);
-        if (balancePeriodLabel && summaryMonthFilter?.value) {
-          const [year, month] = summaryMonthFilter.value.split("-").map(Number);
-          balancePeriodLabel.textContent = new Date(
-            year,
-            month - 1,
-            1,
-          ).toLocaleDateString("id-ID", { month: "long", year: "numeric" });
-        }
-        updateDailyExpenseSummary();
+        renderSummaryMetrics({
+          allTimeBalance,
+          balance,
+          totalIncome,
+          totalExpense,
+          selectedMonth: summaryMonthFilter?.value,
+          elements: {
+            totalBalanceAllTime: totalBalanceAllTimeEl,
+            totalBalance: totalBalanceEl,
+            totalIncome: totalIncomeEl,
+            totalExpense: totalExpenseEl,
+            balancePeriod: balancePeriodLabel,
+          },
+          formatRupiah,
+          DateCtor: Date,
+        });
+        updateDailyExpenseSummary({
+          transactions: state.allTransactions,
+          selectedDate: dailyExpenseDate?.value,
+          totalElement: dailyExpenseTotalEl,
+          countElement: dailyExpenseCountEl,
+          formatRupiah,
+        });
 
-        const filteredTransactions = getFilteredTransactions();
-        const filterActive = isFilterActive();
+        const filteredTransactions = getFilteredTransactions(
+          state.allTransactions,
+          state.filters,
+        );
+        const filterActive = isFilterActive(state.filters);
 
         if (txCountBadgeEl) {
           txCountBadgeEl.textContent = filterActive
-            ? `${filteredTransactions.length} / ${allTransactions.length}`
-            : `${allTransactions.length}`;
+            ? `${filteredTransactions.length} / ${state.allTransactions.length}`
+            : `${state.allTransactions.length}`;
         }
 
         // Update Charts & Analytics
-        updateExpenseChart(summaryTransactions);
-        updateHistoryBarChart(summaryTransactions);
-        renderInsights(totalIncome, totalExpense, summaryTransactions);
-        renderPulse();
-        renderRecent();
+        updateExpenseChart({
+          canvas: document.getElementById("expenseChart"),
+          emptyChartElement: document.getElementById("chart-empty-state"),
+          transactions: summaryTransactions,
+          categoryConfig,
+          ChartCtor: Chart,
+          getChartInstance: () => expenseChartInstance,
+          setChartInstance: (chart) => {
+            expenseChartInstance = chart;
+          },
+          formatRupiah,
+        });
+        updateHistoryBarChart({
+          canvas: document.getElementById("historyBarChart"),
+          transactions: summaryTransactions,
+          ChartCtor: Chart,
+          getChartInstance: () => historyChartInstance,
+          setChartInstance: (chart) => {
+            historyChartInstance = chart;
+          },
+          formatRupiah,
+          axisRupiah,
+        });
+        renderInsights({
+          container: document.getElementById("analytics-insights-container"),
+          totalIncome,
+          totalExpense,
+          transactions: summaryTransactions,
+          formatRupiah,
+          esc,
+        });
+        renderPulse({
+          transactions: state.allTransactions,
+          selectedMonth: summaryMonthFilter?.value,
+          elements: {
+            box: document.getElementById("mx-pulse"),
+            deltaNet: document.getElementById("delta-net"),
+            deltaIncome: document.getElementById("delta-income"),
+            deltaExpense: document.getElementById("delta-expense"),
+            forecast: document.getElementById("pulse-forecast"),
+            canvas: document.getElementById("pulseChart"),
+          },
+          DateCtor: Date,
+          localDateString,
+          ChartCtor: Chart,
+          getChartInstance: () => pulseChart,
+          setChartInstance: (chart) => {
+            pulseChart = chart;
+          },
+          formatRupiah,
+          axisRupiah,
+        });
+        renderRecent({
+          container: document.getElementById("mx-recent-list"),
+          transactions: state.allTransactions,
+          categoryConfig,
+          formatRupiah,
+          onEditTransaction: window.editTransaction,
+          onDeleteTransaction: window.deleteTransaction,
+          documentRef: document,
+        });
         renderBudget();
 
-        if (allTransactions.length === 0) {
+        if (state.allTransactions.length === 0) {
           emptyState.classList.remove("hide");
           noResultsState.classList.add("hide");
           txListEl.classList.add("hide");
           txListEl.innerHTML = "";
-          renderPagination(0);
+          renderPagination({
+            totalItems: 0,
+            currentPage: state.currentPage,
+            itemsPerPage: ITEMS_PER_PAGE,
+            elements: {
+              container: document.getElementById("pagination-container"),
+              info: document.getElementById("pagination-info"),
+              buttons: document.getElementById("pagination-buttons"),
+            },
+            setCurrentPage: (page) => {
+              state.currentPage = page;
+            },
+            renderData,
+          });
         } else if (filteredTransactions.length === 0) {
           emptyState.classList.add("hide");
           noResultsState.classList.remove("hide");
           txListEl.classList.add("hide");
           txListEl.innerHTML = "";
-          renderPagination(0);
+          renderPagination({
+            totalItems: 0,
+            currentPage: state.currentPage,
+            itemsPerPage: ITEMS_PER_PAGE,
+            elements: {
+              container: document.getElementById("pagination-container"),
+              info: document.getElementById("pagination-info"),
+              buttons: document.getElementById("pagination-buttons"),
+            },
+            setCurrentPage: (page) => {
+              state.currentPage = page;
+            },
+            renderData,
+          });
         } else {
           emptyState.classList.add("hide");
           noResultsState.classList.add("hide");
           txListEl.classList.remove("hide");
 
-          const startIndex = (currentPage - 1) * itemsPerPage;
+          const startIndex = (state.currentPage - 1) * ITEMS_PER_PAGE;
           const paginatedTransactions = filteredTransactions.slice(
             startIndex,
-            startIndex + itemsPerPage,
+            startIndex + ITEMS_PER_PAGE,
           );
 
           txListEl.innerHTML = "";
 
-          let lastDay = null;
           const yday = new Date(Date.now() - 864e5).toLocaleDateString("en-CA");
-          paginatedTransactions.forEach((tx) => {
-            const isIncome = tx.type === "income";
-            const sign = isIncome ? "+" : "-";
-
-            const dateObj = new Date(tx.date + "T00:00:00");
-            const formattedDate = isNaN(dateObj.getTime())
-              ? esc(tx.date)
-              : dateObj.toLocaleDateString("id-ID", {
-                  day: "numeric",
-                  month: "short",
-                  year: "numeric",
-                });
-
-            const catInfo =
-              categoryConfig[tx.category] || categoryConfig["Lainnya"];
-
-            const categoryBadge = tx.category
-              ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] font-semibold border rounded-md ${catInfo.badgeClass}">
-                  <i class="fa-solid ${catInfo.icon} text-[10px]"></i> ${esc(tx.category)}
-                 </span>`
-              : "";
-
-            const item = document.createElement("div");
-            item.className =
-              "flex items-center justify-between p-3.5 md:p-4 rounded-xl border border-slate-100 bg-white hover:shadow-md transition-shadow group";
-
-            item.innerHTML = `
-              <div class="flex items-center gap-3 md:gap-4 min-w-0">
-                  <div class="w-10 h-10 md:w-12 md:h-12 rounded-full flex items-center justify-center text-base md:text-lg shrink-0 ${isIncome ? "bg-emerald-50 text-emerald-600" : "bg-rose-50 text-rose-600"}">
-                      <i class="fa-solid ${isIncome ? "fa-arrow-trend-up" : "fa-arrow-trend-down"}"></i>
-                  </div>
-                  <div class="min-w-0">
-                      <h4 class="font-bold text-slate-800 text-sm md:text-base line-clamp-2 break-words">${esc(tx.description)}</h4>
-                      <div class="flex flex-wrap items-center gap-2 mt-0.5">
-                          <p class="text-xs font-medium text-slate-400">${formattedDate}</p>
-                          ${categoryBadge}
-                      </div>
-                  </div>
-              </div>
-              <div class="flex flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-3 shrink-0">
-                  <span class="mx-sensitive-money font-bold text-sm md:text-base ${isIncome ? "text-emerald-600" : "text-slate-800"}">
-                      ${sign} ${formatRupiah(tx.amount)}
-                  </span>
-                  <div class="flex items-center gap-1.5 md:gap-2">
-                  <button onclick="editTransaction('${esc(tx.id)}')" class="tx-act rounded-full bg-slate-100 text-slate-500 hover:bg-blue-100 hover:text-blue-600 flex items-center justify-center transition-colors" title="Edit Transaksi" aria-label="Edit transaksi ${esc(tx.description)}">
-                      <i class="fa-solid fa-pen-to-square text-xs"></i>
-                  </button>
-                  <button onclick="deleteTransaction('${esc(tx.id)}')" class="tx-act rounded-full bg-slate-100 text-slate-400 hover:bg-rose-100 hover:text-rose-600 flex items-center justify-center transition-colors" title="Hapus Transaksi" aria-label="Hapus transaksi ${esc(tx.description)}">
-                      <i class="fa-solid fa-trash-can text-xs"></i>
-                  </button>
-                  </div>
-              </div>
-            `;
-            if (filters.sort.startsWith("date") && tx.date !== lastDay) {
-              lastDay = tx.date;
-              const h = document.createElement("p");
-              h.className = "mx-day";
-              h.textContent =
-                tx.date === todayISO
-                  ? "Hari ini"
-                  : tx.date === yday
-                    ? "Kemarin"
-                    : formattedDate;
-              txListEl.appendChild(h);
-            }
-            txListEl.appendChild(item);
+          renderTransactionRows({
+            container: txListEl,
+            transactions: paginatedTransactions,
+            sortMode: state.filters.sort,
+            todayISO: renderTodayISO,
+            yesterdayISO: yday,
+            categoryConfig,
+            formatRupiah,
+            esc,
+            documentRef: document,
+            DateCtor: Date,
           });
 
-          renderPagination(filteredTransactions.length);
+          renderPagination({
+            totalItems: filteredTransactions.length,
+            currentPage: state.currentPage,
+            itemsPerPage: ITEMS_PER_PAGE,
+            elements: {
+              container: document.getElementById("pagination-container"),
+              info: document.getElementById("pagination-info"),
+              buttons: document.getElementById("pagination-buttons"),
+            },
+            setCurrentPage: (page) => {
+              state.currentPage = page;
+            },
+            renderData,
+          });
         }
       }
 
       // --- EKSPOR CSV: mengunduh transaksi sesuai filter aktif (hanya membaca data) ---
       document
         .getElementById("export-csv-btn")
-        ?.addEventListener("click", () => {
-          const rows = getFilteredTransactions();
-          if (!rows.length)
-            return showToast("Tidak ada transaksi untuk diekspor.", "info");
-          const q = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
-          const csv = ["Tanggal,Tipe,Kategori,Deskripsi,Nominal"]
-            .concat(
-              rows.map((t) =>
-                [
-                  t.date,
-                  t.type === "income" ? "Pemasukan" : "Pengeluaran",
-                  q(t.category),
-                  q(t.description),
-                  t.amount,
-                ].join(","),
-              ),
-            )
-            .join("\r\n");
-          const a = Object.assign(document.createElement("a"), {
-            href: URL.createObjectURL(
-              new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }),
-            ),
-            download: `montra-transaksi-${new Date().toLocaleDateString("en-CA")}.csv`,
-          });
-          a.click();
-          URL.revokeObjectURL(a.href);
-          showToast(`${rows.length} transaksi diekspor.`, "success");
-        });
+        ?.addEventListener("click", () =>
+          exportTransactionsCsv({
+            allTransactions: state.allTransactions,
+            filters: state.filters,
+            showToast,
+            documentRef: document,
+            URLApi: URL,
+            BlobCtor: Blob,
+            now: new Date(),
+          }),
+        );
 
       // --- RINGKASAN DINAMIS: perbandingan bulan lalu, proyeksi, tren 6 bulan (hanya membaca data) ---
       let pulseChart = null;
-      function renderPulse() {
-        const box = document.getElementById("mx-pulse");
-        if (!box) return;
-        box.classList.toggle("hide", allTransactions.length === 0);
-        const setDelta = (id, html) => {
-          const el = document.getElementById(id);
-          if (el) el.innerHTML = html;
-        };
-        if (!allTransactions.length) {
-          ["delta-net", "delta-income", "delta-expense"].forEach((id) =>
-            setDelta(id, ""),
-          );
-          return;
-        }
-        const [y, m] = (summaryMonthFilter?.value || todayISO.slice(0, 7))
-          .split("-")
-          .map(Number);
-        const keyOf = (off) => {
-          const d = new Date(y, m - 1 + off, 1);
-          return (
-            d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0")
-          );
-        };
-        const sum = (k, t) =>
-          allTransactions
-            .filter((x) => x.type === t && (x.date || "").slice(0, 7) === k)
-            .reduce((a, x) => a + (Number(x.amount) || 0), 0);
-        const cur = { i: sum(keyOf(0), "income"), e: sum(keyOf(0), "expense") };
-        const prev = {
-          i: sum(keyOf(-1), "income"),
-          e: sum(keyOf(-1), "expense"),
-        };
-        cur.n = cur.i - cur.e;
-        prev.n = prev.i - prev.e;
-        const chip = (c, p, upIsGood) => {
-          if (p === 0)
-            return `<span class="chip">${c === 0 ? "Belum ada data" : "Tidak ada data bulan lalu"}</span>`;
-          const pct = ((c - p) / Math.abs(p)) * 100,
-            up = pct >= 0;
-          if (Math.abs(pct) < 0.5)
-            return `<span class="chip">Sama seperti bulan lalu</span>`;
-          return `<span class="chip ${up === upIsGood ? "good" : "bad"}"><i class="fa-solid fa-arrow-${up ? "up" : "down"}"></i> ${Math.abs(pct).toFixed(0)}% dari bulan lalu</span>`;
-        };
-        setDelta("delta-net", chip(cur.n, prev.n, true));
-        setDelta("delta-income", chip(cur.i, prev.i, true));
-        setDelta("delta-expense", chip(cur.e, prev.e, false));
-
-        const dim = new Date(y, m, 0).getDate();
-        const isNow = todayISO.slice(0, 7) === keyOf(0);
-        const days = isNow ? new Date().getDate() : dim;
-        const avg = cur.e / days;
-        document.getElementById("pulse-forecast").innerHTML =
-          cur.e === 0
-            ? "Belum ada pengeluaran di bulan ini."
-            : `Rata-rata pengeluaran <b class="mx-sensitive-money">${formatRupiah(avg)}</b> per hari` +
-              (isNow
-                ? `. Jika polanya sama, total bulan ini sekitar <b class="mx-sensitive-money">${formatRupiah(avg * dim)}</b>.`
-                : ".");
-
-        const labels = [],
-          inc = [],
-          exp = [];
-        for (let o = -5; o <= 0; o++) {
-          const k = keyOf(o),
-            [yy, mm] = k.split("-").map(Number);
-          labels.push(
-            new Date(yy, mm - 1, 1).toLocaleDateString("id-ID", {
-              month: "short",
-            }),
-          );
-          inc.push(sum(k, "income"));
-          exp.push(sum(k, "expense"));
-        }
-        const ds = [
-          {
-            label: "Pemasukan",
-            data: inc,
-            backgroundColor: "#70B98A",
-            borderRadius: 6,
-          },
-          {
-            label: "Pengeluaran",
-            data: exp,
-            backgroundColor: "#E17D82",
-            borderRadius: 6,
-          },
-        ];
-        if (pulseChart) {
-          pulseChart.data.labels = labels;
-          pulseChart.data.datasets = ds;
-          pulseChart.update();
-          return;
-        }
-        pulseChart = new Chart(document.getElementById("pulseChart"), {
-          type: "bar",
-          data: { labels, datasets: ds },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-              legend: {
-                labels: {
-                  color: "#94a397",
-                  boxWidth: 10,
-                  font: { family: "Inter", size: 11 },
-                },
-              },
-              tooltip: {
-                callbacks: {
-                  label: (c) => ` ${c.dataset.label}: ${formatRupiah(c.raw)}`,
-                },
-              },
-            },
-            scales: {
-              x: { ticks: { color: "#9aaca0" }, grid: { display: false } },
-              y: {
-                beginAtZero: true,
-                ticks: {
-                  color: "#94a397",
-                  callback: axisRupiah,
-                },
-                grid: { color: "rgba(190,220,198,.10)" },
-              },
-            },
-          },
-        });
-      }
       tabBtnAnalytics.addEventListener("click", () =>
         setTimeout(() => pulseChart?.resize(), 80),
       );
@@ -3218,292 +2786,169 @@
       fab.removeEventListener("click", baseOpen);
       fab.addEventListener("click", () => window.mxOpenSheet());
 
-      // --- TRANSAKSI TERBARU di Beranda (5 teratas, hanya membaca data) ---
-      function renderRecent() {
-        const list = document.getElementById("mx-recent-list");
-        if (!list) return;
-        list.innerHTML = "";
-        if (!allTransactions.length) {
-          const p = document.createElement("p");
-          p.className = "mx-recent-empty";
-          p.textContent =
-            "Belum ada transaksi. Tekan tombol + untuk mencatat yang pertama.";
-          list.appendChild(p);
-          return;
-        }
-        allTransactions.slice(0, 5).forEach((tx) => {
-          const inc = tx.type === "income";
-          const d = new Date(tx.date + "T00:00:00");
-          const when = isNaN(d)
-            ? tx.date
-            : d.toLocaleDateString("id-ID", { day: "numeric", month: "short" });
-          const row = document.createElement("div");
-          row.className = "mx-recent-row " + (inc ? "inc" : "exp");
-          const ic = document.createElement("span");
-          ic.className = "ic";
-          ic.innerHTML = `<i class="fa-solid ${(categoryConfig[tx.category] || categoryConfig["Lainnya"]).icon}"></i>`;
-          const txt = document.createElement("div");
-          txt.className = "txt";
-          const t = document.createElement("b");
-          t.textContent = tx.description || "(tanpa keterangan)";
-          const m = document.createElement("small");
-          m.textContent = `${tx.category || "Lainnya"} • ${when}`;
-          txt.append(t, m);
-          const amt = document.createElement("strong");
-          amt.className = "mx-sensitive-money";
-          amt.textContent = `${inc ? "+" : "-"} ${formatRupiah(tx.amount)}`;
-          const mk = (cls, icon, label, fn) => {
-            const b = document.createElement("button");
-            b.type = "button";
-            b.className = cls;
-            b.title = label;
-            b.setAttribute(
-              "aria-label",
-              `${label} ${tx.description || ""}`.trim(),
-            );
-            b.innerHTML = `<i class="fa-solid ${icon}"></i>`;
-            b.onclick = () => fn(tx.id);
-            return b;
-          };
-          const side = document.createElement("div");
-          side.className = "side";
-          const acts = document.createElement("div");
-          acts.className = "acts";
-          acts.append(
-            mk(
-              "act",
-              "fa-pen-to-square",
-              "Edit transaksi",
-              window.editTransaction,
-            ),
-            mk(
-              "act del",
-              "fa-trash-can",
-              "Hapus transaksi",
-              window.deleteTransaction,
-            ),
-          );
-          side.append(amt, acts);
-          row.append(ic, txt, side);
-          list.appendChild(row);
-        });
-      }
-
       // --- ANGGARAN BULANAN per kategori (Firestore, kompatibel dengan data lama) ---
-      let budgets = {};
-      let unsubscribeBudgets = null;
       const budgetRows = {};
       const budgetDoc = (uid) =>
         doc(db, "artifacts", appId, "users", uid, "settings", "budgets");
-      const currentMonthKey = () => {
-        const now = new Date();
-        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-      };
-      let budgetMonthKey = currentMonthKey();
-      const getBudgetLimits = (monthKey = budgetMonthKey) => {
-        // Data lama di field `limits` tetap menjadi fallback agar tidak hilang.
-        const monthly = budgets.monthlyLimits?.[monthKey];
-        return monthly && typeof monthly === "object"
-          ? monthly
-          : budgets.limits || {};
-      };
+      let automaticBudgetMonthKey = state.budgetMonthKey;
+      let budgetMonthWasChangedManually = false;
+      let budgetSaveSessionGeneration = 0;
+      function updateAutomaticBudgetMonth() {
+        const currentMonth = localDateString().slice(0, 7);
+        if (
+          !budgetMonthWasChangedManually &&
+          automaticBudgetMonthKey &&
+          state.budgetMonthKey === automaticBudgetMonthKey &&
+          automaticBudgetMonthKey !== currentMonth
+        ) {
+          state.budgetMonthKey = currentMonth;
+          automaticBudgetMonthKey = currentMonth;
+          return true;
+        }
+        return false;
+      }
+      function resetBudgetMonthForAccountChange() {
+        const currentMonth = localDateString().slice(0, 7);
+        state.budgetMonthKey = currentMonth;
+        automaticBudgetMonthKey = currentMonth;
+        budgetMonthWasChangedManually = false;
+      }
+      function resetBudgetInputsForAccountChange() {
+        const budgetInputs = document.querySelectorAll("#mx-budget-list input");
+        const activeElement = document.activeElement;
+        const activeBudgetInput = Array.from(budgetInputs).includes(activeElement)
+          ? activeElement
+          : null;
+        budgetInputs.forEach((input) => {
+          input.value = "";
+        });
+        activeBudgetInput?.blur();
+      }
       function startBudgetListener(uid) {
-        if (unsubscribeBudgets) unsubscribeBudgets();
-        unsubscribeBudgets = onSnapshot(
-          budgetDoc(uid),
-          (snap) => {
-            budgets = snap.exists() ? snap.data() : {};
-            if (!budgets.limits) budgets.limits = {};
-            if (!budgets.monthlyLimits) budgets.monthlyLimits = {};
-            renderBudget();
+        return startBudgetListenerModule(uid, {
+          db,
+          appId,
+          doc,
+          onSnapshot,
+          setBudgets: (value) => {
+            state.budgets = value;
           },
-          (err) => {
-            console.error("Budget Error:", err);
-            showToast("Gagal memuat anggaran.", "error");
+          getUnsubscribe: () => state.unsubscribeBudgets,
+          setUnsubscribe: (unsubscribe) => {
+            state.unsubscribeBudgets = unsubscribe;
           },
-        );
+          renderBudget,
+          showToast,
+          logError: (message, error) => console.error(message, error),
+          showRetryButton: () => retryLoadBtn.classList.remove("hide"),
+        });
       }
       async function saveBudget(cat, val) {
-        if (!currentUser) return;
+        const operationUser = state.currentUser;
+        if (!operationUser?.uid) return;
+        const ownerUid = operationUser.uid;
+        const operationSessionGeneration = budgetSaveSessionGeneration;
+        const monthKey = state.budgetMonthKey;
+        const category = cat;
         const safeVal = Math.max(0, Number(val) || 0);
-        const monthlyLimits = { ...(budgets.monthlyLimits || {}) };
-        const limitsForMonth = { ...getBudgetLimits(budgetMonthKey) };
-        if (safeVal > 0) limitsForMonth[cat] = safeVal;
-        else delete limitsForMonth[cat];
-        monthlyLimits[budgetMonthKey] = limitsForMonth;
+        const budgetRef = budgetDoc(ownerUid);
+        const isOperationSessionCurrent = () =>
+          budgetSaveSessionGeneration === operationSessionGeneration &&
+          state.currentUser?.uid === ownerUid;
         try {
-          await setDoc(budgetDoc(currentUser.uid), {
-            ...budgets,
-            limits: budgets.limits || {},
-            monthlyLimits,
-            updatedAt: serverTimestamp(),
+          await runTransaction(db, async (transaction) => {
+            const snapshot = await transaction.get(budgetRef);
+            const currentData = snapshot.exists() ? snapshot.data() : {};
+            const monthlyLimits = { ...(currentData.monthlyLimits || {}) };
+            const limitsForMonth = {
+              ...getBudgetLimits(currentData, monthKey),
+            };
+            if (safeVal > 0) limitsForMonth[category] = safeVal;
+            else delete limitsForMonth[category];
+            monthlyLimits[monthKey] = limitsForMonth;
+
+            transaction.set(budgetRef, {
+              ...currentData,
+              limits: currentData.limits || {},
+              monthlyLimits,
+              updatedAt: serverTimestamp(),
+            });
           });
+          if (!isOperationSessionCurrent()) return;
           showToast(
             safeVal > 0
-              ? `Anggaran ${cat} untuk ${formatBudgetMonth(budgetMonthKey)} disimpan.`
-              : `Anggaran ${cat} dihapus dari periode ini.`,
+              ? `Anggaran ${category} untuk ${formatBudgetMonth(monthKey)} disimpan.`
+              : `Anggaran ${category} dihapus dari periode ini.`,
             "success",
           );
         } catch (e) {
           console.error("Budget Save Error:", e);
-          showToast("Gagal menyimpan anggaran.", "error");
+          if (isOperationSessionCurrent())
+            showToast("Gagal menyimpan anggaran.", "error");
         }
-      }
-      function formatBudgetMonth(key) {
-        if (!/^\d{4}-\d{2}$/.test(key || "")) return "bulan ini";
-        const [year, month] = key.split("-").map(Number);
-        return new Date(year, month - 1, 1).toLocaleDateString("id-ID", {
-          month: "long",
-          year: "numeric",
-        });
-      }
-      function buildBudgetRows() {
-        const list = document.getElementById("mx-budget-list");
-        if (list.children.length) return;
-        expenseCategories.forEach((cat) => {
-          const info = categoryConfig[cat] || categoryConfig["Lainnya"];
-          const row = document.createElement("div");
-          row.className = "bgt-row";
-          row.innerHTML = `<div class="bgt-top"><span class="ic"><i class="fa-solid ${info.icon}"></i></span><div class="bgt-name"><b></b><small class="mx-sensitive-money"></small></div><form class="bgt-set"><input type="number" min="0" step="1000" inputmode="numeric" placeholder="Batas (Rp)"><button type="submit">Simpan</button></form></div><div class="bgt-bar"><i></i></div><p class="bgt-note mx-sensitive-money"></p>`;
-          row.querySelector("b").textContent = cat;
-          const inp = row.querySelector("input");
-          inp.setAttribute("aria-label", `Batas anggaran ${cat}`);
-          row.querySelector("form").addEventListener("submit", (e) => {
-            e.preventDefault();
-            saveBudget(cat, parseFloat(inp.value) || 0);
-            inp.blur();
-          });
-          list.appendChild(row);
-          budgetRows[cat] = row;
-        });
       }
       function renderBudget() {
-        const list = document.getElementById("mx-budget-list");
-        if (!list) return;
-        buildBudgetRows();
-        const picker = document.getElementById("bgt-month-picker");
-        if (picker && picker.value !== budgetMonthKey)
-          picker.value = budgetMonthKey;
-        const limits = getBudgetLimits(budgetMonthKey);
-        const spent = {};
-        allTransactions.forEach((t) => {
-          if (
-            t.type === "expense" &&
-            String(t.date || "").startsWith(budgetMonthKey)
-          ) {
-            const c = t.category || "Lainnya";
-            spent[c] = (spent[c] || 0) + (Number(t.amount) || 0);
-          }
+        return renderBudgetModule({
+          updateAutomaticBudgetMonth,
+          getBudgetContext: () => ({
+            budgets: state.budgets,
+            budgetMonthKey: state.budgetMonthKey,
+            transactions: state.allTransactions,
+          }),
+          elements: {
+            getList: () => document.getElementById("mx-budget-list"),
+            getMonthPicker: () => document.getElementById("bgt-month-picker"),
+            getSummaryLimit: () =>
+              document.getElementById("bgt-summary-limit"),
+            getSummarySpent: () =>
+              document.getElementById("bgt-summary-spent"),
+            getSummaryRemaining: () =>
+              document.getElementById("bgt-summary-remaining"),
+            getSummaryUnplanned: () =>
+              document.getElementById("bgt-summary-unplanned"),
+            getSummaryPeriod: () =>
+              document.getElementById("bgt-summary-period"),
+            getSummarySpentNote: () =>
+              document.getElementById("bgt-summary-spent-note"),
+            getSummaryRemainingNote: () =>
+              document.getElementById("bgt-summary-remaining-note"),
+            getTotalText: () => document.getElementById("bgt-total-text"),
+            getTotalBox: () =>
+              document.querySelector("#mx-budget .bgt-total"),
+            getTotalBar: () => document.getElementById("bgt-total-bar"),
+            getCategoryCount: () =>
+              document.getElementById("bgt-category-count"),
+            getAlert: () => document.getElementById("mx-budget-alert"),
+          },
+          expenseCategories,
+          categoryConfig,
+          budgetRows,
+          documentRef: document,
+          buildBudgetRows,
+          getBudgetLimits,
+          calculateBudgetSummary,
+          formatRupiah,
+          formatBudgetMonth,
+          saveBudget,
         });
-        let totalLimit = 0,
-          totalSpent = 0,
-          allSpent = 0,
-          over = 0,
-          warn = 0,
-          configured = 0;
-        expenseCategories.forEach((cat) => {
-          const row = budgetRows[cat],
-            lim = Number(limits[cat]) || 0,
-            sp = spent[cat] || 0;
-          const pct = lim > 0 ? (sp / lim) * 100 : 0;
-          allSpent += sp;
-          if (lim > 0) {
-            configured++;
-            totalLimit += lim;
-            totalSpent += sp;
-            if (pct >= 100) over++;
-            else if (pct >= 80) warn++;
-          }
-          row.dataset.state = !lim
-            ? "none"
-            : pct >= 100
-              ? "over"
-              : pct >= 80
-                ? "warn"
-                : "ok";
-          row.querySelector("small").textContent = lim
-            ? `${formatRupiah(sp)} dari ${formatRupiah(lim)}`
-            : `Terpakai ${formatRupiah(sp)} • belum ada batas`;
-          row.querySelector(".bgt-bar i").style.width =
-            Math.min(pct, 100) + "%";
-          row.querySelector(".bgt-note").textContent = !lim
-            ? sp
-              ? `Belum ada batas • ${formatRupiah(sp)} terpakai`
-              : "Atur batas agar pengeluaran kategori ini terpantau"
-            : sp > lim
-              ? `Melebihi batas ${formatRupiah(sp - lim)}`
-              : sp === lim
-                ? "Anggaran habis • 100% terpakai"
-                : `${pct >= 80 ? "Hampir habis • " : "Sisa "}${formatRupiah(lim - sp)} • ${Math.round(pct)}% terpakai`;
-          const inp = row.querySelector("input");
-          if (document.activeElement !== inp) inp.value = lim || "";
-        });
-        const unplanned = expenseCategories.reduce(
-          (sum, cat) =>
-            sum + (!(Number(limits[cat]) > 0) ? spent[cat] || 0 : 0),
-          0,
-        );
-        const remaining = totalLimit - totalSpent;
-        const pctTotal = totalLimit > 0 ? (totalSpent / totalLimit) * 100 : 0;
-        document.getElementById("bgt-summary-limit").textContent =
-          formatRupiah(totalLimit);
-        document.getElementById("bgt-summary-spent").textContent =
-          formatRupiah(allSpent);
-        document.getElementById("bgt-summary-remaining").textContent =
-          formatRupiah(remaining);
-        document.getElementById("bgt-summary-unplanned").textContent =
-          formatRupiah(unplanned);
-        document.getElementById("bgt-summary-period").textContent =
-          formatBudgetMonth(budgetMonthKey);
-        document.getElementById("bgt-summary-spent-note").textContent =
-          "Total pengeluaran pada periode ini";
-        document.getElementById("bgt-summary-remaining-note").textContent =
-          remaining < 0 ? "Anggaran terlampaui" : "Sisa dari total anggaran";
-        document.getElementById("bgt-total-text").textContent = totalLimit
-          ? `${Math.round(pctTotal)}% anggaran telah digunakan${unplanned ? ` • ${formatRupiah(unplanned)} belum memiliki batas` : ""}`
-          : "Belum ada anggaran untuk periode ini. Mulai dengan menetapkan batas kategori.";
-        const totalBox = document.querySelector("#mx-budget .bgt-total");
-        if (totalBox)
-          totalBox.dataset.state = !totalLimit
-            ? "none"
-            : remaining < 0
-              ? "over"
-              : pctTotal >= 80
-                ? "warn"
-                : "ok";
-        document.getElementById("bgt-total-bar").style.width = totalLimit
-          ? Math.min(pctTotal, 100) + "%"
-          : "0%";
-        document.getElementById("bgt-category-count").textContent =
-          `${configured} dari ${expenseCategories.length} kategori diatur`;
-        const alertEl = document.getElementById("mx-budget-alert");
-        if (alertEl) {
-          alertEl.classList.toggle("hide", !(over || warn));
-          alertEl.dataset.state = over ? "over" : "warn";
-          alertEl.querySelector("span").textContent = over
-            ? `${over} kategori melebihi anggaran bulan ini`
-            : `${warn} kategori hampir mencapai batas anggaran`;
-        }
       }
       document
         .getElementById("bgt-month-picker")
         ?.addEventListener("change", (e) => {
           if (!/^\d{4}-\d{2}$/.test(e.target.value || "")) return;
-          budgetMonthKey = e.target.value;
+          if (e.isTrusted) budgetMonthWasChangedManually = true;
+          state.budgetMonthKey = e.target.value;
           renderBudget();
         });
 
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && currentUser) renderBudget();
+        if (!document.hidden && state.currentUser) {
+          if (refreshAutomaticDateFilters()) renderData();
+          renderBudget();
+        }
       });
 
       // --- FINANCIAL GOALS: isolated from transactions and monthly budgets ---
-      let savingsGoals = [];
-      const goalContributions = {};
-      const goalContributionUnsubs = {};
-      let unsubscribeGoals = null;
-      let contributionModalGoalId = null;
-
       const goalsCollection = (uid) =>
         collection(db, "artifacts", appId, "users", uid, "savingsGoals");
       const goalDocument = (uid, goalId) =>
@@ -3532,168 +2977,72 @@
           contributionId,
         );
 
+      const getGoalListenerDependencies = () => ({
+        onSnapshot,
+        goalsCollection,
+        contributionsCollection,
+        getSavingsGoals: () => state.savingsGoals,
+        setSavingsGoals: (goals) => {
+          state.savingsGoals = goals;
+        },
+        getGoalsUnsubscribe: () => state.unsubscribeGoals,
+        setGoalsUnsubscribe: (unsubscribe) => {
+          state.unsubscribeGoals = unsubscribe;
+        },
+        getGoalContributionUnsubs: () => state.goalContributionUnsubs,
+        clearGoalContributionUnsubs: () =>
+          Object.keys(state.goalContributionUnsubs).forEach(
+            (goalId) => delete state.goalContributionUnsubs[goalId],
+          ),
+        setGoalContributionUnsubscribe: (goalId, unsubscribe) => {
+          state.goalContributionUnsubs[goalId] = unsubscribe;
+        },
+        clearGoalContributionUnsubscribe: (goalId) => {
+          delete state.goalContributionUnsubs[goalId];
+        },
+        getGoalContributions: () => state.goalContributions,
+        setGoalContributions: (goalId, contributions) => {
+          state.goalContributions[goalId] = contributions;
+        },
+        clearGoalContributions: (goalId) => {
+          delete state.goalContributions[goalId];
+        },
+        renderGoals,
+        loadingElement: document.getElementById("goals-loading"),
+        emptyElement: document.getElementById("goals-empty"),
+        showToast,
+        logError: (message, error) => console.error(message, error),
+        showRetryButton: () => retryLoadBtn.classList.remove("hide"),
+      });
+
       function clearGoalListeners() {
-        if (unsubscribeGoals) unsubscribeGoals();
-        unsubscribeGoals = null;
-        Object.values(goalContributionUnsubs).forEach((unsub) => unsub());
-        Object.keys(goalContributionUnsubs).forEach(
-          (key) => delete goalContributionUnsubs[key],
-        );
-        Object.keys(goalContributions).forEach(
-          (key) => delete goalContributions[key],
-        );
-        savingsGoals = [];
+        clearGoalListenersModule(getGoalListenerDependencies());
       }
 
       function startGoalsListener(uid) {
-        clearGoalListeners();
-        const loading = document.getElementById("goals-loading");
-        if (loading) loading.classList.remove("hide");
-        unsubscribeGoals = onSnapshot(
-          goalsCollection(uid),
-          (snapshot) => {
-            savingsGoals = snapshot.docs.map((item) => ({
-              id: item.id,
-              ...item.data(),
-            }));
-            const liveIds = new Set(savingsGoals.map((goal) => goal.id));
-
-            Object.keys(goalContributionUnsubs).forEach((goalId) => {
-              if (!liveIds.has(goalId)) {
-                goalContributionUnsubs[goalId]();
-                delete goalContributionUnsubs[goalId];
-                delete goalContributions[goalId];
-              }
-            });
-
-            savingsGoals.forEach((goal) => {
-              if (goalContributionUnsubs[goal.id]) return;
-              goalContributions[goal.id] = [];
-              goalContributionUnsubs[goal.id] = onSnapshot(
-                contributionsCollection(uid, goal.id),
-                (contributionSnapshot) => {
-                  goalContributions[goal.id] = contributionSnapshot.docs
-                    .map((item) => ({ id: item.id, ...item.data() }))
-                    .sort((a, b) =>
-                      String(b.date || "").localeCompare(String(a.date || "")),
-                    );
-                  renderGoals();
-                },
-                (error) => {
-                  console.error("Goal contribution listener:", error);
-                  showToast("Gagal memuat kontribusi tabungan.", "error");
-                },
-              );
-            });
-            if (loading) loading.classList.add("hide");
-            renderGoals();
-          },
-          (error) => {
-            console.error("Goals listener:", error);
-            if (loading)
-              loading.textContent =
-                "Target tabungan gagal dimuat. Periksa koneksi dan izin Firebase.";
-            showToast("Gagal memuat target tabungan.", "error");
-          },
-        );
+        return startGoalListenersModule(uid, getGoalListenerDependencies());
       }
 
       function localDateString() {
-        const now = new Date();
-        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-      }
-
-      function formatGoalDate(value) {
-        if (!value) return "Tanpa tenggat";
-        const date = new Date(`${value}T00:00:00`);
-        return Number.isNaN(date.getTime())
-          ? "Tanggal tidak valid"
-          : date.toLocaleDateString("id-ID", {
-              day: "numeric",
-              month: "short",
-              year: "numeric",
-            });
-      }
-
-      function getGoalSaved(goalId) {
-        return (goalContributions[goalId] || []).reduce(
-          (sum, contribution) =>
-            sum + Math.max(0, Number(contribution.amount) || 0),
-          0,
-        );
+        return formatLocalDate(new Date());
       }
 
       function renderGoals() {
-        const list = document.getElementById("goals-list");
-        if (!list) return;
-        const totalTarget = savingsGoals.reduce(
-          (sum, goal) => sum + (Number(goal.targetAmount) || 0),
-          0,
-        );
-        const totalSaved = savingsGoals.reduce(
-          (sum, goal) => sum + getGoalSaved(goal.id),
-          0,
-        );
-        document.getElementById("goals-total-target").textContent =
-          formatRupiah(totalTarget);
-        document.getElementById("goals-total-progress").textContent =
-          `${formatRupiah(totalSaved)} terkumpul`;
-        document.getElementById("goals-count").textContent =
-          `${savingsGoals.length} target`;
-        document
-          .getElementById("goals-empty")
-          .classList.toggle("hide", savingsGoals.length > 0);
-        list.innerHTML = "";
-
-        savingsGoals.sort(
-          (a, b) =>
-            (a.createdAt?.toMillis?.() || 0) - (b.createdAt?.toMillis?.() || 0),
-        );
-        savingsGoals.forEach((goal) => {
-          const saved = getGoalSaved(goal.id);
-          const target = Math.max(0, Number(goal.targetAmount) || 0);
-          const pct = target > 0 ? (saved / target) * 100 : 0;
-          const remaining = Math.max(0, target - saved);
-          const contributions = goalContributions[goal.id] || [];
-          const card = document.createElement("article");
-          card.className = "goal-card";
-          card.dataset.goalId = goal.id;
-          const safeTitle = esc(goal.title || "Target tanpa nama");
-          const safeNote = esc(goal.note || "");
-          card.innerHTML = `
-            <div class="goal-card-top">
-              <span class="goal-card-icon"><i class="fa-solid fa-bullseye"></i></span>
-              <div class="goal-card-title"><h4>${safeTitle}</h4><p>${safeNote || "Target tabungan pribadi"}</p></div>
-              <button type="button" class="goal-icon-action" data-goal-action="edit" aria-label="Edit target"><i class="fa-solid fa-pen"></i></button>
-              <button type="button" class="goal-icon-action danger" data-goal-action="delete" aria-label="Hapus target"><i class="fa-solid fa-trash"></i></button>
-            </div>
-            <div class="goal-progress-numbers">
-              <strong>${formatRupiah(saved)}</strong><span>dari ${formatRupiah(target)}</span>
-            </div>
-            <div class="goal-progress-track"><i style="width:${Math.min(pct, 100)}%"></i></div>
-            <div class="goal-progress-meta"><span>${Math.round(pct)}% tercapai</span><span>${remaining ? `Sisa ${formatRupiah(remaining)}` : "Target tercapai"}</span></div>
-            <div class="goal-card-footer"><span><i class="fa-regular fa-calendar"></i> ${formatGoalDate(goal.deadline)}</span><button type="button" data-goal-action="contribute"><i class="fa-solid fa-plus"></i> Tambah tabungan</button></div>
-            <div class="goal-contributions">
-              <div class="goal-contributions-head"><b>Kontribusi terbaru</b><span>${contributions.length} catatan</span></div>
-              ${
-                contributions.length
-                  ? contributions
-                      .slice(0, 3)
-                      .map(
-                        (item) => `
-                <div class="goal-contribution-row" data-contribution-id="${esc(item.id)}">
-                  <div><b>${formatRupiah(Number(item.amount) || 0)}</b><small>${formatGoalDate(item.date)}${item.note ? ` · ${esc(item.note)}` : ""}</small></div>
-                  <div class="goal-contribution-actions">
-                    <button type="button" data-contribution-action="edit" aria-label="Edit kontribusi"><i class="fa-solid fa-pen"></i></button>
-                    <button type="button" data-contribution-action="delete" aria-label="Hapus kontribusi"><i class="fa-solid fa-trash"></i></button>
-                  </div>
-                </div>`,
-                      )
-                      .join("")
-                  : '<p class="goal-no-contribution">Belum ada kontribusi. Catat tabungan pertamamu.</p>'
-              }
-            </div>`;
-          list.appendChild(card);
+        renderGoalsRenderer({
+          savingsGoals: state.savingsGoals,
+          goalContributions: state.goalContributions,
+          elements: {
+            list: document.getElementById("goals-list"),
+            totalTarget: document.getElementById("goals-total-target"),
+            totalProgress: document.getElementById("goals-total-progress"),
+            count: document.getElementById("goals-count"),
+            empty: document.getElementById("goals-empty"),
+          },
+          documentRef: document,
+          getGoalSaved,
+          formatRupiah,
+          formatGoalDate,
+          esc,
         });
       }
 
@@ -3712,7 +3061,8 @@
         .getElementById("goal-form")
         .addEventListener("submit", async (event) => {
           event.preventDefault();
-          if (!currentUser) return;
+          const ownerUid = state.currentUser?.uid;
+          if (!ownerUid) return;
           const title = document.getElementById("goal-name").value.trim();
           const targetAmount = Number(
             document.getElementById("goal-target").value,
@@ -3733,16 +3083,17 @@
           button.disabled = true;
           try {
             if (editId) {
-              await updateDoc(goalDocument(currentUser.uid, editId), {
+              await updateDoc(goalDocument(ownerUid, editId), {
                 title,
                 targetAmount,
                 deadline,
                 note,
                 updatedAt: serverTimestamp(),
               });
+              if (state.currentUser?.uid !== ownerUid) return;
               showToast("Target tabungan diperbarui.", "success");
             } else {
-              await addDoc(goalsCollection(currentUser.uid), {
+              await addDoc(goalsCollection(ownerUid), {
                 title,
                 targetAmount,
                 deadline,
@@ -3750,12 +3101,14 @@
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               });
+              if (state.currentUser?.uid !== ownerUid) return;
               showToast("Target tabungan berhasil dibuat.", "success");
             }
             resetGoalForm();
           } catch (error) {
             console.error("Save goal:", error);
-            showToast("Gagal menyimpan target tabungan.", "error");
+            if (state.currentUser?.uid === ownerUid)
+              showToast("Gagal menyimpan target tabungan.", "error");
           } finally {
             button.disabled = false;
           }
@@ -3766,7 +3119,7 @@
         .addEventListener("click", resetGoalForm);
 
       function openContributionModal(goalId, contribution = null) {
-        contributionModalGoalId = goalId;
+        state.contributionModalGoalId = goalId;
         const form = document.getElementById("goal-contribution-form");
         form.reset();
         document.getElementById("contribution-goal-id").value = goalId;
@@ -3792,7 +3145,7 @@
         document
           .getElementById("goal-contribution-modal")
           .classList.add("hide");
-        contributionModalGoalId = null;
+        state.contributionModalGoalId = null;
       }
 
       document
@@ -3812,7 +3165,8 @@
         .getElementById("goal-contribution-form")
         .addEventListener("submit", async (event) => {
           event.preventDefault();
-          if (!currentUser || !contributionModalGoalId) return;
+          const ownerUid = state.currentUser?.uid;
+          if (!ownerUid || !state.contributionModalGoalId) return;
           const goalId = document.getElementById("contribution-goal-id").value;
           const contributionId = document.getElementById(
             "contribution-edit-id",
@@ -3841,7 +3195,7 @@
           try {
             if (contributionId) {
               await updateDoc(
-                contributionDocument(currentUser.uid, goalId, contributionId),
+                contributionDocument(ownerUid, goalId, contributionId),
                 {
                   amount,
                   date,
@@ -3849,20 +3203,23 @@
                   updatedAt: serverTimestamp(),
                 },
               );
+              if (state.currentUser?.uid !== ownerUid) return;
               showToast("Kontribusi diperbarui.", "success");
             } else {
-              await addDoc(contributionsCollection(currentUser.uid, goalId), {
+              await addDoc(contributionsCollection(ownerUid, goalId), {
                 amount,
                 date,
                 note,
                 createdAt: serverTimestamp(),
               });
+              if (state.currentUser?.uid !== ownerUid) return;
               showToast("Kontribusi berhasil dicatat.", "success");
             }
             closeContributionModal();
           } catch (error) {
             console.error("Save contribution:", error);
-            showToast("Gagal menyimpan kontribusi.", "error");
+            if (state.currentUser?.uid === ownerUid)
+              showToast("Gagal menyimpan kontribusi.", "error");
           } finally {
             button.disabled = false;
           }
@@ -3872,9 +3229,9 @@
         .getElementById("goals-list")
         .addEventListener("click", async (event) => {
           const card = event.target.closest(".goal-card");
-          if (!card || !currentUser) return;
+          if (!card || !state.currentUser) return;
           const goalId = card.dataset.goalId;
-          const goal = savingsGoals.find((item) => item.id === goalId);
+          const goal = state.savingsGoals.find((item) => item.id === goalId);
           if (!goal) return;
           const goalAction =
             event.target.closest("[data-goal-action]")?.dataset.goalAction;
@@ -3910,6 +3267,8 @@
             return;
           }
           if (goalAction === "delete") {
+            const ownerUid = state.currentUser?.uid;
+            if (!ownerUid) return;
             if (
               !confirm(
                 `Hapus target "${goal.title}" beserta seluruh catatan kontribusinya?`,
@@ -3918,7 +3277,7 @@
               return;
             try {
               const contributionSnapshot = await getDocs(
-                contributionsCollection(currentUser.uid, goalId),
+                contributionsCollection(ownerUid, goalId),
               );
               const docs = contributionSnapshot.docs;
               for (let index = 0; index < docs.length; index += 450) {
@@ -3928,129 +3287,50 @@
                   .forEach((item) => batch.delete(item.ref));
                 await batch.commit();
               }
-              await deleteDoc(goalDocument(currentUser.uid, goalId));
-              showToast("Target dan catatan kontribusinya dihapus.", "success");
+              await deleteDoc(goalDocument(ownerUid, goalId));
+              if (state.currentUser?.uid === ownerUid)
+                showToast(
+                  "Target dan catatan kontribusinya dihapus.",
+                  "success",
+                );
             } catch (error) {
               console.error("Delete goal:", error);
-              showToast(
-                "Gagal menghapus target. Periksa koneksi lalu coba lagi.",
-                "error",
-              );
+              if (state.currentUser?.uid === ownerUid)
+                showToast(
+                  "Gagal menghapus target. Periksa koneksi lalu coba lagi.",
+                  "error",
+                );
             }
             return;
           }
           if (contributionRow && contributionAction === "edit") {
-            const contribution = (goalContributions[goalId] || []).find(
+            const contribution = (state.goalContributions[goalId] || []).find(
               (item) => item.id === contributionRow.dataset.contributionId,
             );
             if (contribution) openContributionModal(goalId, contribution);
             return;
           }
           if (contributionRow && contributionAction === "delete") {
+            const ownerUid = state.currentUser?.uid;
+            if (!ownerUid) return;
             if (!confirm("Hapus catatan kontribusi ini?")) return;
             try {
               await deleteDoc(
                 contributionDocument(
-                  currentUser.uid,
+                  ownerUid,
                   goalId,
                   contributionRow.dataset.contributionId,
                 ),
               );
-              showToast("Kontribusi dihapus.", "success");
+              if (state.currentUser?.uid === ownerUid)
+                showToast("Kontribusi dihapus.", "success");
             } catch (error) {
               console.error("Delete contribution:", error);
-              showToast("Gagal menghapus kontribusi.", "error");
+              if (state.currentUser?.uid === ownerUid)
+                showToast("Gagal menghapus kontribusi.", "error");
             }
           }
         });
-
-      // --- URUNGKAN HAPUS: memulihkan dokumen yang sama (ID dan isi identik) selama 6 detik ---
-      function showUndoToast(tx) {
-        if (!tx) return showToast("Transaksi berhasil dihapus.", "info");
-        const ownerUid = currentUser?.uid;
-        const t = document.createElement("div");
-        t.className = "mx-undo-toast";
-        t.innerHTML =
-          '<i class="fa-solid fa-trash-can"></i><span>Transaksi dihapus</span>';
-        const b = document.createElement("button");
-        b.type = "button";
-        b.textContent = "Urungkan";
-        t.appendChild(b);
-        toastContainer.appendChild(t);
-        const close = () => {
-          t.classList.add("out");
-          setTimeout(() => t.remove(), 300);
-        };
-        const timer = setTimeout(close, 6000);
-        b.onclick = async () => {
-          clearTimeout(timer);
-          b.disabled = true;
-          try {
-            if (!currentUser || currentUser.uid !== ownerUid)
-              throw new Error("Sesi berbeda dari pemilik transaksi");
-            const { id, ...data } = tx;
-            await setDoc(
-              doc(
-                db,
-                "artifacts",
-                appId,
-                "users",
-                currentUser.uid,
-                "transactions",
-                id,
-              ),
-              data,
-            );
-            showToast("Transaksi dipulihkan.", "success");
-          } catch (e) {
-            console.error("Undo Error:", e);
-            showToast("Gagal memulihkan transaksi.", "error");
-          }
-          close();
-        };
-      }
-
-      // --- Utilitas: escape HTML & pesan error autentikasi yang jelas ---
-      function esc(v) {
-        return String(v ?? "").replace(
-          /[&<>"']/g,
-          (c) =>
-            ({
-              "&": "&amp;",
-              "<": "&lt;",
-              ">": "&gt;",
-              '"': "&quot;",
-              "'": "&#39;",
-            })[c],
-        );
-      }
-      function authErrorMessage(error) {
-        const code = error?.code || "";
-        const map = {
-          "auth/invalid-credential": "Email atau password salah.",
-          "auth/wrong-password": "Email atau password salah.",
-          "auth/user-not-found": "Email atau password salah.",
-          "auth/invalid-email": "Format email tidak valid.",
-          "auth/missing-password": "Password belum diisi.",
-          "auth/user-disabled": "Akun ini dinonaktifkan.",
-          "auth/too-many-requests":
-            "Terlalu banyak percobaan. Coba lagi beberapa menit lagi.",
-          "auth/network-request-failed":
-            "Tidak ada koneksi internet. Periksa jaringan Anda.",
-          "auth/email-already-in-use": "Email sudah terdaftar. Silakan masuk.",
-          "auth/weak-password":
-            "Password terlalu lemah. Gunakan minimal 6 karakter.",
-          "auth/operation-not-allowed":
-            "Metode masuk ini belum diaktifkan di Firebase.",
-          "auth/unauthorized-domain":
-            "Domain situs ini belum diizinkan di Firebase (Authentication > Settings > Authorized domains).",
-          "auth/popup-blocked":
-            "Pop-up diblokir browser. Izinkan pop-up lalu coba lagi.",
-          "auth/account-exists-with-different-credential":
-            "Email ini sudah terdaftar dengan cara masuk lain. Masuk dengan email dan password.",
-        };
-        return map[code] || "Terjadi kesalahan. Silakan coba lagi.";
-      }
 
       // --- Masuk dengan Google (akun terverifikasi oleh Google) ---
       document
@@ -4074,9 +3354,5 @@
           }
         });
     </script>
-
-    <!-- MONTRA UX POLISH PATCH: lapisan tambahan, tanpa mengubah alur transaksi/Firebase -->
-
-    <!-- MONTRA BLACK + EMERALD THEME -->
   </body>
 </html>

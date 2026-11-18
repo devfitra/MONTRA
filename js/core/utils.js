@@ -10,7 +10,7 @@ export function formatRupiah(amount) {
     currency: "IDR",
     minimumFractionDigits: 0,
     maximumFractionDigits: 0,
-  }).format(amount || 0);
+  }).format(amount);
 }
 
 // Format angka Rupiah untuk sumbu grafik
@@ -66,7 +66,7 @@ export function authErrorMessage(error) {
     "auth/operation-not-allowed":
       "Metode masuk ini belum diaktifkan di Firebase.",
     "auth/unauthorized-domain":
-      "Domain situs ini belum diizinkan di Firebase.",
+      "Domain situs ini belum diizinkan di Firebase (Authentication > Settings > Authorized domains).",
     "auth/popup-blocked":
       "Pop-up diblokir browser. Izinkan pop-up lalu coba lagi.",
     "auth/account-exists-with-different-credential":

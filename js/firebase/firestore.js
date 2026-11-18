@@ -9,6 +9,7 @@ export {
   updateDoc,
   doc,
   setDoc,
+  runTransaction,
   serverTimestamp,
   getDocs,
   writeBatch,

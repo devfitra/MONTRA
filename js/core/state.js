@@ -29,6 +29,21 @@ export const state = {
     dateEnd: "",
     sort: "date-desc",
   },
+
+  // Goals dan kontribusi tabungan
+  savingsGoals: [],
+  goalContributions: {},
+  goalContributionUnsubs: {},
+  unsubscribeGoals: null,
+  contributionModalGoalId: null,
+
+  // Anggaran bulanan
+  budgets: {},
+  unsubscribeBudgets: null,
+  budgetMonthKey: (() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  })(),
 };
 
 // Konfigurasi pagination

@@ -25,3 +25,8 @@ pnpm-debug.log*
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Firebase Admin SDK credentials
+serviceAccountKey.json
+*service-account*.json
+firebase-adminsdk-*.json
