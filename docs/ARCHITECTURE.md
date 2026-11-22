@@ -39,3 +39,19 @@ index.html
 - `app.js`: bootstrap dan menghubungkan modul.
 
 Jangan membuat `state.js` sebagai tempat semua hal ditumpuk. State bersama hanya untuk nilai yang benar-benar perlu dibagikan.
+
+## Perkembangan Struktur Aktual (Pasca Milestone 4)
+
+Selama implementasi Milestone 4 (Tahap 15), pembagian modul disempurnakan dengan memisahkan utilitas murni dan fungsi rendering visual agar fitur (`js/modules/`) tetap fokus pada domain logic dan manajemen data:
+
+- `js/utils/`: Utilitas dan helper murni tanpa efek samping DOM (mis. `budget.js`, `categories.js`, `formatters.js`, `goals.js`, `summary.js`).
+- `js/renderers/`: Fungsi rendering UI murni yang menerima elemen DOM dan data via parameter (mis. `budget.js`, `charts.js`, `dashboard.js`, `goals.js`, `toast.js`, `transactions.js`).
+- `js/modules/`: Logika alur fitur, operasi domain, dan listener Firestore (`transactions.js`, `budgets.js`, `goals.js`).
+- `index.html`: Berperan aktif sebagai entry point, integration layer, DOM adapter, dan auth lifecycle coordinator.
+- `js/core/app.js`: Disiapkan sebagai target entry point terpadu pada **Milestone 5 (Bootstrap)**.
+
+### Catatan Hasil Audit Konsolidasi Tahap 15 (15J-AF)
+- Seluruh 21 file JavaScript lolos validasi sintaksis.
+- Graf dependensi modul menunjukkan 0 siklus (circular dependencies).
+- Kontrak import/export konsisten tanpa referensi rusak.
+- Seluruh fungsi tersisa di `index.html` dikonfirmasi sebagai integration layer dan dipertahankan hingga Milestone 5.
