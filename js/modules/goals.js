@@ -245,3 +245,117 @@ export function startGoalListeners(uid, dependencies) {
     setGoalsUnsubscribe(goalsHandle);
   }
 }
+
+/**
+ * Mereset form target tabungan kembali ke mode default (tambah baru).
+ * Elemen yang tidak dikirim diambil dari documentRef memakai ID tetap.
+ *
+ * @param {Object} [options={}]
+ * @param {HTMLFormElement} [options.form] - Elemen form (#goal-form)
+ * @param {HTMLInputElement} [options.editIdInput] - Input hidden edit ID (#goal-edit-id)
+ * @param {HTMLElement} [options.headingElement] - Elemen judul form (#goal-form-heading)
+ * @param {HTMLButtonElement} [options.submitButton] - Tombol submit form (#goal-submit)
+ * @param {HTMLElement} [options.cancelButton] - Tombol batal edit (#goal-cancel-edit)
+ * @param {Document} [options.documentRef] - Dokumen tempat elemen dicari
+ */
+export function resetGoalForm({
+  form,
+  editIdInput,
+  headingElement,
+  submitButton,
+  cancelButton,
+  documentRef = document,
+} = {}) {
+  const resolve = (element, id) => element || documentRef.getElementById(id);
+  const formElement = resolve(form, "goal-form");
+  const editIdElement = resolve(editIdInput, "goal-edit-id");
+  const headingElementResolved = resolve(headingElement, "goal-form-heading");
+  const submitButtonResolved = resolve(submitButton, "goal-submit");
+  const cancelButtonResolved = resolve(cancelButton, "goal-cancel-edit");
+
+  if (formElement) formElement.reset();
+  if (editIdElement) editIdElement.value = "";
+  if (headingElementResolved)
+    headingElementResolved.textContent = "Buat target baru";
+  if (submitButtonResolved) {
+    submitButtonResolved.innerHTML =
+      '<i class="fa-solid fa-plus"></i> Simpan target';
+  }
+  if (cancelButtonResolved) cancelButtonResolved.classList.add("hide");
+}
+
+/**
+ * Mengosongkan form kontribusi tabungan ke kondisi default (mode tambah baru).
+ * Tidak mengubah state.contributionModalGoalId.
+ *
+ * @param {Object} [options={}]
+ * @param {Document} [options.documentRef] - Dokumen tempat elemen dicari
+ * @param {Function} [options.localDateString] - Sumber tanggal default (YYYY-MM-DD)
+ */
+export function resetContributionModal({
+  documentRef = document,
+  localDateString,
+} = {}) {
+  documentRef.getElementById("goal-contribution-form").reset();
+  documentRef.getElementById("contribution-goal-id").value = "";
+  documentRef.getElementById("contribution-edit-id").value = "";
+  documentRef.getElementById("contribution-amount").value = "";
+  documentRef.getElementById("contribution-date").value = localDateString();
+  documentRef.getElementById("contribution-note").value = "";
+  documentRef.getElementById("goal-contribution-title").textContent =
+    "Tambah kontribusi";
+  documentRef.getElementById("goal-contribution-submit").textContent =
+    "Simpan kontribusi";
+}
+
+/**
+ * Membuka modal kontribusi, lalu mengisi form dari data kontribusi (opsional).
+ *
+ * @param {string} goalId - ID target tabungan
+ * @param {Object|null} [contribution=null] - Kontribusi yang diedit
+ * @param {Object} [options={}]
+ * @param {Object} [options.state] - State aplikasi (contributionModalGoalId)
+ * @param {Document} [options.documentRef] - Dokumen tempat elemen dicari
+ * @param {Function} [options.localDateString] - Sumber tanggal default (YYYY-MM-DD)
+ */
+export function openContributionModal(
+  goalId,
+  contribution = null,
+  { state, documentRef = document, localDateString } = {},
+) {
+  state.contributionModalGoalId = goalId;
+  const form = documentRef.getElementById("goal-contribution-form");
+  form.reset();
+  documentRef.getElementById("contribution-goal-id").value = goalId;
+  documentRef.getElementById("contribution-edit-id").value =
+    contribution?.id || "";
+  documentRef.getElementById("contribution-amount").value =
+    contribution?.amount ?? "";
+  documentRef.getElementById("contribution-date").value =
+    contribution?.date || localDateString();
+  documentRef.getElementById("contribution-note").value =
+    contribution?.note || "";
+  documentRef.getElementById("goal-contribution-title").textContent =
+    contribution ? "Edit kontribusi" : "Tambah kontribusi";
+  documentRef.getElementById("goal-contribution-submit").textContent =
+    contribution ? "Simpan perubahan" : "Simpan kontribusi";
+  documentRef
+    .getElementById("goal-contribution-modal")
+    .classList.remove("hide");
+  documentRef.getElementById("contribution-amount").focus();
+}
+
+/**
+ * Menutup modal kontribusi dan mengosongkan penanda target aktif.
+ *
+ * @param {Object} [options={}]
+ * @param {Object} [options.state] - State aplikasi (contributionModalGoalId)
+ * @param {Document} [options.documentRef] - Dokumen tempat elemen dicari
+ */
+export function closeContributionModal({
+  state,
+  documentRef = document,
+} = {}) {
+  documentRef.getElementById("goal-contribution-modal").classList.add("hide");
+  state.contributionModalGoalId = null;
+}

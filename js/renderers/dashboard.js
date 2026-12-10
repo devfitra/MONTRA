@@ -202,3 +202,70 @@ export function renderRecent({
     container.appendChild(row);
   });
 }
+
+/**
+ * Controller rollover filter tanggal dashboard: filter bulan ringkasan dan
+ * filter tanggal pengeluaran harian. Nilai otomatis hanya dipindah ke
+ * periode berjalan bila pengguna belum memilih secara manual dan input
+ * masih berisi nilai otomatis sebelumnya.
+ *
+ * @param {Object} dependencies
+ * @param {HTMLElement|null} dependencies.summaryMonthFilter - Input bulan ringkasan (#summary-month-filter)
+ * @param {HTMLElement|null} dependencies.dailyExpenseDate - Input tanggal harian (#daily-expense-date)
+ * @param {Function} dependencies.localDateString - Pengambil tanggal lokal (YYYY-MM-DD)
+ * @returns {{ refresh: (todayDate?: string) => boolean, markSummaryMonthChangedManually: () => void, markDailyExpenseDateChangedManually: () => void }}
+ */
+export function createDateFilterRollover({
+  summaryMonthFilter,
+  dailyExpenseDate,
+  localDateString,
+}) {
+  const todayISO = localDateString();
+  let automaticSummaryMonth = summaryMonthFilter ? todayISO.slice(0, 7) : "";
+  let automaticDailyExpenseDate = dailyExpenseDate ? todayISO : "";
+  let summaryMonthWasChangedManually = false;
+  let dailyExpenseDateWasChangedManually = false;
+  if (summaryMonthFilter) summaryMonthFilter.value = automaticSummaryMonth;
+  if (dailyExpenseDate) dailyExpenseDate.value = automaticDailyExpenseDate;
+
+  function refresh(todayDate = localDateString()) {
+    const currentMonth = todayDate.slice(0, 7);
+    let changed = false;
+
+    if (
+      summaryMonthFilter &&
+      !summaryMonthWasChangedManually &&
+      automaticSummaryMonth &&
+      summaryMonthFilter.value === automaticSummaryMonth &&
+      automaticSummaryMonth !== currentMonth
+    ) {
+      summaryMonthFilter.value = currentMonth;
+      automaticSummaryMonth = currentMonth;
+      changed = true;
+    }
+
+    if (
+      dailyExpenseDate &&
+      !dailyExpenseDateWasChangedManually &&
+      automaticDailyExpenseDate &&
+      dailyExpenseDate.value === automaticDailyExpenseDate &&
+      automaticDailyExpenseDate !== todayDate
+    ) {
+      dailyExpenseDate.value = todayDate;
+      automaticDailyExpenseDate = todayDate;
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  return {
+    refresh,
+    markSummaryMonthChangedManually() {
+      summaryMonthWasChangedManually = true;
+    },
+    markDailyExpenseDateChangedManually() {
+      dailyExpenseDateWasChangedManually = true;
+    },
+  };
+}

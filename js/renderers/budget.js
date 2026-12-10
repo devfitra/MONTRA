@@ -25,6 +25,26 @@ export function buildBudgetRows({
   });
 }
 
+/**
+ * Mengosongkan input batas anggaran lalu melepas fokus dari input yang aktif.
+ * Dipakai saat akun berganti agar nilai lama tidak tertinggal di form.
+ * Hanya memakai documentRef yang diberikan, tanpa akses DOM global.
+ *
+ * @param {Object} dependencies
+ * @param {Document} dependencies.documentRef - Dokumen pemilik elemen anggaran
+ */
+export function resetBudgetInputs({ documentRef }) {
+  const budgetInputs = documentRef.querySelectorAll("#mx-budget-list input");
+  const activeElement = documentRef.activeElement;
+  const activeBudgetInput = Array.from(budgetInputs).includes(activeElement)
+    ? activeElement
+    : null;
+  budgetInputs.forEach((input) => {
+    input.value = "";
+  });
+  activeBudgetInput?.blur();
+}
+
 export function renderBudget({
   updateAutomaticBudgetMonth,
   getBudgetContext,

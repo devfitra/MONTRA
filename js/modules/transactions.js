@@ -58,7 +58,7 @@ export function getFilteredTransactions(allTransactions, filters) {
 }
 
 // Mengatur tampilan tombol preset tanggal
-export function setActivePresetButton(activeBtn, presetButtons) {
+function setActivePresetButton(activeBtn, presetButtons) {
   presetButtons.forEach((btn) => {
     if (btn) {
       btn.classList.remove(
@@ -85,7 +85,7 @@ export function setActivePresetButton(activeBtn, presetButtons) {
 }
 
 // Mengatur preset rentang tanggal
-export function setPresetDate(type, filters, elements, setCurrentPage, renderData) {
+function setPresetDate(type, filters, elements, setCurrentPage, renderData) {
   const today = new Date();
   let startDate, endDate;
 
@@ -127,7 +127,7 @@ export function setPresetDate(type, filters, elements, setCurrentPage, renderDat
 }
 
 // Mereset filter tanpa bergantung pada state atau DOM global
-export function resetFilters({
+function resetFilters({
   filters,
   setCurrentPage,
   elements,
@@ -339,6 +339,35 @@ export function editTransaction(docId, {
 
   if (activeTab !== "transactions") setView("home");
   form.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+export function createAmountHintElement({
+  amountInput,
+  formatRupiah,
+  documentRef,
+}) {
+  const hint = documentRef.createElement("p");
+  hint.id = "amount-hint";
+  amountInput.insertAdjacentElement("afterend", hint);
+
+  const update = () => {
+    const v = parseFloat(amountInput.value);
+    hint.textContent = v > 0 ? formatRupiah(v) : "";
+  };
+
+  const clear = () => {
+    hint.textContent = "";
+  };
+
+  return { element: hint, update, clear };
+}
+
+export function setDeleteModalInert({ inert, documentRef }) {
+  documentRef
+    .querySelectorAll("#app-screen header, #app-screen main, #mx-fab, #mx-bottom-nav")
+    .forEach((el) => {
+      el.inert = inert;
+    });
 }
 
 export function openDeleteConfirmation(docId, {

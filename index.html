@@ -1466,22 +1466,35 @@
       import { esc } from "./js/core/utils.js";
       import { formatRupiah } from "./js/core/utils.js";
       import { authErrorMessage } from "./js/core/utils.js";
+      import { createNavigationController } from "./js/core/navigation.js";
+      import { createAuthSwitcher } from "./js/core/auth-view.js";
+      import { createMoneyPrivacyController } from "./js/core/money-privacy.js";
       import {
         formatBudgetMonth,
         formatGoalDate,
         formatLocalDate,
+        axisRupiah,
+        localDateString,
       } from "./js/utils/formatters.js";
       import {
         calculateBudgetSummary,
         getBudgetLimits,
       } from "./js/utils/budget.js";
-      import { getGoalSaved } from "./js/utils/goals.js";
-      import { getSummaryMonthTransactions } from "./js/utils/summary.js";
+      import {
+        getGoalSaved,
+        isValidGoalInput,
+        isValidContributionInput,
+      } from "./js/utils/goals.js";
+      import {
+        getSummaryMonthTransactions,
+        calculateTransactionTotals,
+      } from "./js/utils/summary.js";
       import {
         updateCategoryOptions as updateCategoryOptionsModule,
       } from "./js/utils/categories.js";
       import {
         buildBudgetRows,
+        resetBudgetInputs,
         renderBudget as renderBudgetModule,
       } from "./js/renderers/budget.js";
       import {
@@ -1489,14 +1502,19 @@
         renderSummaryMetrics,
         updateDailyExpenseSummary,
         renderRecent,
+        createDateFilterRollover,
       } from "./js/renderers/dashboard.js";
       import { renderTransactionRows } from "./js/renderers/transactions.js";
-      import { renderGoals as renderGoalsRenderer } from "./js/renderers/goals.js";
+      import {
+        renderGoals as renderGoalsRenderer,
+        fillGoalFormForEdit,
+      } from "./js/renderers/goals.js";
       import {
         updateExpenseChart,
         updateHistoryBarChart,
         renderPulse,
       } from "./js/renderers/charts.js";
+      import { showToast as showToastRenderer } from "./js/renderers/toast.js";
       import { ITEMS_PER_PAGE, state } from "./js/core/state.js";
       import {
         isFilterActive,
@@ -1506,15 +1524,27 @@
         exportTransactionsCsv,
         resetTransactionForm,
         editTransaction,
+        createAmountHintElement,
+        setDeleteModalInert,
         openDeleteConfirmation,
         confirmDeleteTransaction,
         showUndoToast,
         startTransactionListener,
       } from "./js/modules/transactions.js";
-      import { startBudgetListener as startBudgetListenerModule } from "./js/modules/budgets.js";
+      import {
+        startBudgetListener as startBudgetListenerModule,
+        saveBudget as saveBudgetModule,
+        updateAutomaticBudgetMonth as updateAutomaticBudgetMonthModule,
+        markBudgetMonthChangedManually as markBudgetMonthChangedManuallyModule,
+        resetBudgetMonthForAccountChange as resetBudgetMonthForAccountChangeModule,
+      } from "./js/modules/budgets.js";
       import {
         clearGoalListeners as clearGoalListenersModule,
         startGoalListeners as startGoalListenersModule,
+        resetGoalForm as resetGoalFormModule,
+        resetContributionModal as resetContributionModalModule,
+        openContributionModal as openContributionModalModule,
+        closeContributionModal as closeContributionModalModule,
       } from "./js/modules/goals.js";
 
       import {
@@ -1540,6 +1570,11 @@
         serverTimestamp,
         getDocs,
         writeBatch,
+        budgetDoc,
+        goalsCollection,
+        goalDocument,
+        contributionsCollection,
+        contributionDocument,
       } from "./js/firebase/firestore.js";
 
       // Global Platform Variables
@@ -1692,57 +1727,26 @@
       const balancePeriodLabel = document.getElementById(
         "balance-period-label",
       );
-      const todayISO = localDateString();
-      let automaticSummaryMonth = summaryMonthFilter
-        ? todayISO.slice(0, 7)
-        : "";
-      let automaticDailyExpenseDate = dailyExpenseDate ? todayISO : "";
-      let summaryMonthWasChangedManually = false;
-      let dailyExpenseDateWasChangedManually = false;
-      if (summaryMonthFilter)
-        summaryMonthFilter.value = automaticSummaryMonth;
-      if (dailyExpenseDate)
-        dailyExpenseDate.value = automaticDailyExpenseDate;
+      const dateFilterRollover = createDateFilterRollover({
+        summaryMonthFilter,
+        dailyExpenseDate,
+        localDateString,
+      });
 
       function refreshAutomaticDateFilters(todayDate = localDateString()) {
-        const currentMonth = todayDate.slice(0, 7);
-        let changed = false;
-
-        if (
-          summaryMonthFilter &&
-          !summaryMonthWasChangedManually &&
-          automaticSummaryMonth &&
-          summaryMonthFilter.value === automaticSummaryMonth &&
-          automaticSummaryMonth !== currentMonth
-        ) {
-          summaryMonthFilter.value = currentMonth;
-          automaticSummaryMonth = currentMonth;
-          changed = true;
-        }
-
-        if (
-          dailyExpenseDate &&
-          !dailyExpenseDateWasChangedManually &&
-          automaticDailyExpenseDate &&
-          dailyExpenseDate.value === automaticDailyExpenseDate &&
-          automaticDailyExpenseDate !== todayDate
-        ) {
-          dailyExpenseDate.value = todayDate;
-          automaticDailyExpenseDate = todayDate;
-          changed = true;
-        }
-
-        return changed;
+        return dateFilterRollover.refresh(todayDate);
       }
 
       if (summaryMonthFilter)
         summaryMonthFilter.addEventListener("change", (event) => {
-          if (event.isTrusted) summaryMonthWasChangedManually = true;
+          if (event.isTrusted)
+            dateFilterRollover.markSummaryMonthChangedManually();
           renderData();
         });
       if (dailyExpenseDate)
         dailyExpenseDate.addEventListener("change", (event) => {
-          if (event.isTrusted) dailyExpenseDateWasChangedManually = true;
+          if (event.isTrusted)
+            dateFilterRollover.markDailyExpenseDateChangedManually();
           updateDailyExpenseSummary({
             transactions: state.allTransactions,
             selectedDate: dailyExpenseDate.value,
@@ -1758,30 +1762,18 @@
       );
       const moneyPrivacyIcon = moneyPrivacyButton?.querySelector("i");
       const moneyPrivacyLabel = moneyPrivacyButton?.querySelector("span");
-      function setMoneyPrivacy(hidden) {
-        document.body.classList.toggle("mx-money-hidden", hidden);
-        if (moneyPrivacyButton) {
-          moneyPrivacyButton.setAttribute("aria-pressed", String(hidden));
-          moneyPrivacyButton.setAttribute(
-            "aria-label",
-            hidden ? "Tampilkan nominal uang" : "Sembunyikan nominal uang",
-          );
-          moneyPrivacyButton.title = hidden
-            ? "Tampilkan nominal uang"
-            : "Sembunyikan nominal uang";
-        }
-        if (moneyPrivacyIcon)
-          moneyPrivacyIcon.className = hidden
-            ? "fa-regular fa-eye"
-            : "fa-regular fa-eye-slash";
-        if (moneyPrivacyLabel)
-          moneyPrivacyLabel.textContent = hidden
-            ? "Tampilkan nominal"
-            : "Sembunyikan nominal";
-      }
+      const moneyPrivacyController = createMoneyPrivacyController({
+        bodyElement: document.body,
+        privacyButton: moneyPrivacyButton,
+        privacyIcon: moneyPrivacyIcon,
+        privacyLabel: moneyPrivacyLabel,
+      });
+
       if (moneyPrivacyButton)
         moneyPrivacyButton.addEventListener("click", () => {
-          setMoneyPrivacy(!document.body.classList.contains("mx-money-hidden"));
+          moneyPrivacyController.setPrivacy(
+            !document.body.classList.contains("mx-money-hidden"),
+          );
         });
       const txListEl = document.getElementById("transaction-list");
       const txCountBadgeEl = document.getElementById("tx-count-badge");
@@ -1794,13 +1786,7 @@
 
       let deleteReturnFocus = null;
       const setDeleteInert = (v) =>
-        document
-          .querySelectorAll(
-            "#app-screen header, #app-screen main, #mx-fab, #mx-bottom-nav",
-          )
-          .forEach((el) => {
-            el.inert = v;
-          });
+        setDeleteModalInert({ inert: v, documentRef: document });
       function cleanupDeleteConfirmation(expectedGeneration) {
         if (
           expectedGeneration !== undefined &&
@@ -1842,34 +1828,23 @@
         "btn-preset-last-month",
       );
       // --- AUTH SWITCHER LOGIC ---
-      function switchToLogin() {
-        loginForm.classList.remove("hide");
-        registerForm.classList.add("hide");
-        authTabLogin.className =
-          "flex-1 py-2.5 rounded-xl text-xs md:text-sm font-bold bg-white text-slate-800 shadow-sm transition-all text-center";
-        authTabRegister.className =
-          "flex-1 py-2.5 rounded-xl text-xs md:text-sm font-bold text-slate-500 hover:text-slate-800 transition-all text-center";
-      }
-
-      function switchToRegister() {
-        loginForm.classList.add("hide");
-        registerForm.classList.remove("hide");
-        authTabRegister.className =
-          "flex-1 py-2.5 rounded-xl text-xs md:text-sm font-bold bg-white text-slate-800 shadow-sm transition-all text-center";
-        authTabLogin.className =
-          "flex-1 py-2.5 rounded-xl text-xs md:text-sm font-bold text-slate-500 hover:text-slate-800 transition-all text-center";
-      }
+      const authSwitcher = createAuthSwitcher({
+        loginForm,
+        registerForm,
+        authTabLogin,
+        authTabRegister,
+      });
 
       showRegisterBtn?.addEventListener("click", (e) => {
         e.preventDefault();
-        switchToRegister();
+        authSwitcher.switchToRegister();
       });
       showLoginBtn?.addEventListener("click", (e) => {
         e.preventDefault();
-        switchToLogin();
+        authSwitcher.switchToLogin();
       });
-      authTabLogin?.addEventListener("click", switchToLogin);
-      authTabRegister?.addEventListener("click", switchToRegister);
+      authTabLogin?.addEventListener("click", authSwitcher.switchToLogin);
+      authTabRegister?.addEventListener("click", authSwitcher.switchToRegister);
 
       // Password Toggle Visibility
       document.querySelectorAll(".toggle-password-btn").forEach((btn) => {
@@ -1914,60 +1889,33 @@
           }
         });
 
-      // --- TAB SWITCHING LOGIC ---
-      function switchTab(tabName) {
-        state.activeTab = tabName;
-        if (tabName === "transactions") {
-          tabBtnTransactions.className =
-            "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold bg-white text-blue-600 shadow-sm transition-all";
-          tabBtnAnalytics.className =
-            "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold text-slate-500 hover:text-slate-800 transition-all";
-          tabContentTransactions.classList.remove("hide");
-          tabContentAnalytics.classList.add("hide");
-        } else {
-          tabBtnAnalytics.className =
-            "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold bg-white text-blue-600 shadow-sm transition-all";
-          tabBtnTransactions.className =
-            "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold text-slate-500 hover:text-slate-800 transition-all";
-          tabContentTransactions.classList.add("hide");
-          tabContentAnalytics.classList.remove("hide");
+      // --- VIEW & TAB NAVIGATION CONTROLLER ---
+      const navigationController = createNavigationController({
+        state,
+        elements: {
+          appScreen,
+          tabBtnTransactions,
+          tabBtnAnalytics,
+          tabContentTransactions,
+          tabContentAnalytics,
+          getDesktopNavMap: () => ({
+            home: tabBtnTransactions,
+            tx: document.getElementById("tab-btn-list"),
+            analytics: tabBtnAnalytics,
+            budget: document.getElementById("tab-btn-budget"),
+            goals: document.getElementById("tab-btn-goals"),
+          }),
+          getBottomNavItems: () =>
+            document.querySelectorAll("#mx-bottom-nav [data-view-go]"),
+        },
+        onChartResize: () => {
+          if (expenseChartInstance) expenseChartInstance.resize();
+          if (historyChartInstance) historyChartInstance.resize();
+        },
+      });
 
-          setTimeout(() => {
-            if (expenseChartInstance) expenseChartInstance.resize();
-            if (historyChartInstance) historyChartInstance.resize();
-          }, 50);
-        }
-      }
-
-      // --- NAVIGASI: Beranda / Transaksi / Analitik ---
-      function setView(view) {
-        appScreen.dataset.view = view;
-        switchTab(view === "analytics" ? "analytics" : "transactions");
-        const on =
-          "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold bg-white text-blue-600 shadow-sm transition-all";
-        const off =
-          "flex items-center gap-2 px-5 py-2 rounded-lg text-xs md:text-sm font-semibold text-slate-500 hover:text-slate-800 transition-all";
-        const map = {
-          home: tabBtnTransactions,
-          tx: document.getElementById("tab-btn-list"),
-          analytics: tabBtnAnalytics,
-          budget: document.getElementById("tab-btn-budget"),
-          goals: document.getElementById("tab-btn-goals"),
-        };
-        Object.entries(map).forEach(([k, b]) => {
-          if (!b) return;
-          b.className = k === view ? on : off;
-          b.setAttribute("aria-current", k === view ? "page" : "false");
-        });
-        document
-          .querySelectorAll("#mx-bottom-nav [data-view-go]")
-          .forEach((b) => {
-            const act = b.dataset.viewGo === view;
-            b.classList.toggle("active", act);
-            b.setAttribute("aria-current", act ? "page" : "false");
-          });
-        window.scrollTo({ top: 0, behavior: "smooth" });
-      }
+      const switchTab = (tabName) => navigationController.switchTab(tabName);
+      const setView = (view) => navigationController.setView(view);
       document
         .querySelectorAll("[data-view-go]")
         .forEach((b) =>
@@ -2000,45 +1948,8 @@
       updateCategoryOptions("expense");
 
       // Toasts
-      // Label sumbu ringkas: 1,5 jt / 750 rb (dipakai semua grafik batang)
-      const axisRupiah = (v) =>
-        v >= 1e6
-          ? String(v / 1e6).replace(".", ",") + " jt"
-          : v >= 1e3
-            ? String(v / 1e3).replace(".", ",") + " rb"
-            : v;
-
-      const showToast = (message, type = "success") => {
-        const toast = document.createElement("div");
-        const bgColor =
-          type === "success"
-            ? "bg-emerald-600"
-            : type === "error"
-              ? "bg-rose-600"
-              : "bg-blue-600";
-        const icon =
-          type === "success"
-            ? "fa-check-circle"
-            : type === "error"
-              ? "fa-circle-xmark"
-              : "fa-info-circle";
-
-        toast.className = `${bgColor} text-white px-5 py-3 rounded-xl shadow-lg flex items-center gap-3 transform translate-x-full opacity-0 toast z-50`;
-        toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span class="font-medium text-sm"></span>`;
-        toast.querySelector("span").textContent = message;
-        toast.dataset.type = type;
-
-        toastContainer.appendChild(toast);
-
-        setTimeout(() => {
-          toast.classList.remove("translate-x-full", "opacity-0");
-        }, 10);
-
-        setTimeout(() => {
-          toast.classList.add("opacity-0", "translate-x-full");
-          setTimeout(() => toast.remove(), 300);
-        }, 3000);
-      };
+      const showToast = (message, type = "success") =>
+        showToastRenderer(message, type, toastContainer);
 
       cancelEditBtn.addEventListener("click", () =>
         resetTransactionForm({
@@ -2133,18 +2044,7 @@
         });
         resetGoalForm();
         closeContributionModal();
-
-        document.getElementById("goal-contribution-form").reset();
-        document.getElementById("contribution-goal-id").value = "";
-        document.getElementById("contribution-edit-id").value = "";
-        document.getElementById("contribution-amount").value = "";
-        document.getElementById("contribution-date").value =
-          localDateString();
-        document.getElementById("contribution-note").value = "";
-        document.getElementById("goal-contribution-title").textContent =
-          "Tambah kontribusi";
-        document.getElementById("goal-contribution-submit").textContent =
-          "Simpan kontribusi";
+        resetContributionModal();
       }
 
       onAuthStateChanged(auth, (user) => {
@@ -2487,32 +2387,16 @@
       function renderData() {
         const renderTodayISO = localDateString();
         refreshAutomaticDateFilters(renderTodayISO);
-        let totalIncome = 0;
-        let totalExpense = 0;
         const summaryTransactions = getSummaryMonthTransactions(
           state.allTransactions,
           summaryMonthFilter?.value,
           new Date().toISOString().slice(0, 7),
         );
-
-        summaryTransactions.forEach((tx) => {
-          if (tx.type === "income") totalIncome += Number(tx.amount) || 0;
-          if (tx.type === "expense") totalExpense += Number(tx.amount) || 0;
-        });
-
-        const balance = totalIncome - totalExpense;
-        // Saldo keseluruhan selalu dihitung dari seluruh transaksi, tidak terpengaruh filter bulan.
-        const allTimeBalance = state.allTransactions.reduce((sum, tx) => {
-          const amount = Number(tx.amount) || 0;
-          return (
-            sum +
-            (tx.type === "income"
-              ? amount
-              : tx.type === "expense"
-                ? -amount
-                : 0)
-          );
-        }, 0);
+        const { totalIncome, totalExpense, balance, allTimeBalance } =
+          calculateTransactionTotals({
+            transactions: state.allTransactions,
+            summaryTransactions,
+          });
         renderSummaryMetrics({
           allTimeBalance,
           balance,
@@ -2759,25 +2643,23 @@
       // --- Kenyamanan input: nominal terbaca + warna teks grafik ---
       if (window.Chart) Chart.defaults.color = "#94a397";
       const amountInput = document.getElementById("tx-amount");
-      const amountHint = document.createElement("p");
-      amountHint.id = "amount-hint";
-      amountInput.insertAdjacentElement("afterend", amountHint);
-      const updateHint = () => {
-        const v = parseFloat(amountInput.value);
-        amountHint.textContent = v > 0 ? formatRupiah(v) : "";
-      };
-      amountInput.addEventListener("input", updateHint);
+      const amountHint = createAmountHintElement({
+        amountInput,
+        formatRupiah,
+        documentRef: document,
+      });
+      amountInput.addEventListener("input", amountHint.update);
       const baseOpen = window.mxOpenSheet,
         baseClose = window.mxCloseSheet;
       let sheetReturnFocus = null;
       window.mxOpenSheet = () => {
         sheetReturnFocus = document.activeElement;
         baseOpen();
-        updateHint();
+        amountHint.update();
       };
       window.mxCloseSheet = () => {
         baseClose();
-        amountHint.textContent = "";
+        amountHint.clear();
         const t = sheetReturnFocus;
         sheetReturnFocus = null;
         const target = t && document.contains(t) && t.offsetParent ? t : fab;
@@ -2788,41 +2670,26 @@
 
       // --- ANGGARAN BULANAN per kategori (Firestore, kompatibel dengan data lama) ---
       const budgetRows = {};
-      const budgetDoc = (uid) =>
-        doc(db, "artifacts", appId, "users", uid, "settings", "budgets");
-      let automaticBudgetMonthKey = state.budgetMonthKey;
-      let budgetMonthWasChangedManually = false;
       let budgetSaveSessionGeneration = 0;
       function updateAutomaticBudgetMonth() {
-        const currentMonth = localDateString().slice(0, 7);
-        if (
-          !budgetMonthWasChangedManually &&
-          automaticBudgetMonthKey &&
-          state.budgetMonthKey === automaticBudgetMonthKey &&
-          automaticBudgetMonthKey !== currentMonth
-        ) {
-          state.budgetMonthKey = currentMonth;
-          automaticBudgetMonthKey = currentMonth;
-          return true;
-        }
-        return false;
+        return updateAutomaticBudgetMonthModule({
+          localDateString,
+          getBudgetMonthKey: () => state.budgetMonthKey,
+          setBudgetMonthKey: (value) => {
+            state.budgetMonthKey = value;
+          },
+        });
       }
       function resetBudgetMonthForAccountChange() {
-        const currentMonth = localDateString().slice(0, 7);
-        state.budgetMonthKey = currentMonth;
-        automaticBudgetMonthKey = currentMonth;
-        budgetMonthWasChangedManually = false;
+        resetBudgetMonthForAccountChangeModule({
+          localDateString,
+          setBudgetMonthKey: (value) => {
+            state.budgetMonthKey = value;
+          },
+        });
       }
       function resetBudgetInputsForAccountChange() {
-        const budgetInputs = document.querySelectorAll("#mx-budget-list input");
-        const activeElement = document.activeElement;
-        const activeBudgetInput = Array.from(budgetInputs).includes(activeElement)
-          ? activeElement
-          : null;
-        budgetInputs.forEach((input) => {
-          input.value = "";
-        });
-        activeBudgetInput?.blur();
+        resetBudgetInputs({ documentRef: document });
       }
       function startBudgetListener(uid) {
         return startBudgetListenerModule(uid, {
@@ -2844,48 +2711,19 @@
         });
       }
       async function saveBudget(cat, val) {
-        const operationUser = state.currentUser;
-        if (!operationUser?.uid) return;
-        const ownerUid = operationUser.uid;
-        const operationSessionGeneration = budgetSaveSessionGeneration;
-        const monthKey = state.budgetMonthKey;
-        const category = cat;
-        const safeVal = Math.max(0, Number(val) || 0);
-        const budgetRef = budgetDoc(ownerUid);
-        const isOperationSessionCurrent = () =>
-          budgetSaveSessionGeneration === operationSessionGeneration &&
-          state.currentUser?.uid === ownerUid;
-        try {
-          await runTransaction(db, async (transaction) => {
-            const snapshot = await transaction.get(budgetRef);
-            const currentData = snapshot.exists() ? snapshot.data() : {};
-            const monthlyLimits = { ...(currentData.monthlyLimits || {}) };
-            const limitsForMonth = {
-              ...getBudgetLimits(currentData, monthKey),
-            };
-            if (safeVal > 0) limitsForMonth[category] = safeVal;
-            else delete limitsForMonth[category];
-            monthlyLimits[monthKey] = limitsForMonth;
-
-            transaction.set(budgetRef, {
-              ...currentData,
-              limits: currentData.limits || {},
-              monthlyLimits,
-              updatedAt: serverTimestamp(),
-            });
-          });
-          if (!isOperationSessionCurrent()) return;
-          showToast(
-            safeVal > 0
-              ? `Anggaran ${category} untuk ${formatBudgetMonth(monthKey)} disimpan.`
-              : `Anggaran ${category} dihapus dari periode ini.`,
-            "success",
-          );
-        } catch (e) {
-          console.error("Budget Save Error:", e);
-          if (isOperationSessionCurrent())
-            showToast("Gagal menyimpan anggaran.", "error");
-        }
+        return saveBudgetModule(cat, val, {
+          db,
+          budgetDoc,
+          runTransaction,
+          serverTimestamp,
+          getBudgetLimits,
+          getCurrentUser: () => state.currentUser,
+          getBudgetMonthKey: () => state.budgetMonthKey,
+          getSessionGeneration: () => budgetSaveSessionGeneration,
+          showToast,
+          formatBudgetMonth,
+          logError: (message, error) => console.error(message, error),
+        });
       }
       function renderBudget() {
         return renderBudgetModule({
@@ -2936,7 +2774,10 @@
         .getElementById("bgt-month-picker")
         ?.addEventListener("change", (e) => {
           if (!/^\d{4}-\d{2}$/.test(e.target.value || "")) return;
-          if (e.isTrusted) budgetMonthWasChangedManually = true;
+          if (e.isTrusted)
+            markBudgetMonthChangedManuallyModule({
+              getBudgetMonthKey: () => state.budgetMonthKey,
+            });
           state.budgetMonthKey = e.target.value;
           renderBudget();
         });
@@ -2949,34 +2790,6 @@
       });
 
       // --- FINANCIAL GOALS: isolated from transactions and monthly budgets ---
-      const goalsCollection = (uid) =>
-        collection(db, "artifacts", appId, "users", uid, "savingsGoals");
-      const goalDocument = (uid, goalId) =>
-        doc(db, "artifacts", appId, "users", uid, "savingsGoals", goalId);
-      const contributionsCollection = (uid, goalId) =>
-        collection(
-          db,
-          "artifacts",
-          appId,
-          "users",
-          uid,
-          "savingsGoals",
-          goalId,
-          "contributions",
-        );
-      const contributionDocument = (uid, goalId, contributionId) =>
-        doc(
-          db,
-          "artifacts",
-          appId,
-          "users",
-          uid,
-          "savingsGoals",
-          goalId,
-          "contributions",
-          contributionId,
-        );
-
       const getGoalListenerDependencies = () => ({
         onSnapshot,
         goalsCollection,
@@ -3023,10 +2836,6 @@
         return startGoalListenersModule(uid, getGoalListenerDependencies());
       }
 
-      function localDateString() {
-        return formatLocalDate(new Date());
-      }
-
       function renderGoals() {
         renderGoalsRenderer({
           savingsGoals: state.savingsGoals,
@@ -3047,14 +2856,7 @@
       }
 
       function resetGoalForm() {
-        const form = document.getElementById("goal-form");
-        form.reset();
-        document.getElementById("goal-edit-id").value = "";
-        document.getElementById("goal-form-heading").textContent =
-          "Buat target baru";
-        document.getElementById("goal-submit").innerHTML =
-          '<i class="fa-solid fa-plus"></i> Simpan target';
-        document.getElementById("goal-cancel-edit").classList.add("hide");
+        resetGoalFormModule({ documentRef: document });
       }
 
       document
@@ -3070,12 +2872,7 @@
           const deadline = document.getElementById("goal-deadline").value;
           const note = document.getElementById("goal-note").value.trim();
           const editId = document.getElementById("goal-edit-id").value;
-          if (
-            !title ||
-            !Number.isFinite(targetAmount) ||
-            targetAmount <= 0 ||
-            targetAmount > 1e13
-          ) {
+          if (!isValidGoalInput({ title, targetAmount })) {
             showToast("Isi nama dan nominal target yang valid.", "error");
             return;
           }
@@ -3119,33 +2916,22 @@
         .addEventListener("click", resetGoalForm);
 
       function openContributionModal(goalId, contribution = null) {
-        state.contributionModalGoalId = goalId;
-        const form = document.getElementById("goal-contribution-form");
-        form.reset();
-        document.getElementById("contribution-goal-id").value = goalId;
-        document.getElementById("contribution-edit-id").value =
-          contribution?.id || "";
-        document.getElementById("contribution-amount").value =
-          contribution?.amount ?? "";
-        document.getElementById("contribution-date").value =
-          contribution?.date || localDateString();
-        document.getElementById("contribution-note").value =
-          contribution?.note || "";
-        document.getElementById("goal-contribution-title").textContent =
-          contribution ? "Edit kontribusi" : "Tambah kontribusi";
-        document.getElementById("goal-contribution-submit").textContent =
-          contribution ? "Simpan perubahan" : "Simpan kontribusi";
-        document
-          .getElementById("goal-contribution-modal")
-          .classList.remove("hide");
-        document.getElementById("contribution-amount").focus();
+        return openContributionModalModule(goalId, contribution, {
+          state,
+          documentRef: document,
+          localDateString,
+        });
       }
 
       function closeContributionModal() {
-        document
-          .getElementById("goal-contribution-modal")
-          .classList.add("hide");
-        state.contributionModalGoalId = null;
+        return closeContributionModalModule({ state, documentRef: document });
+      }
+
+      function resetContributionModal() {
+        return resetContributionModalModule({
+          documentRef: document,
+          localDateString,
+        });
       }
 
       document
@@ -3178,12 +2964,7 @@
           const note = document
             .getElementById("contribution-note")
             .value.trim();
-          if (
-            !Number.isFinite(amount) ||
-            amount <= 0 ||
-            amount > 1e13 ||
-            !date
-          ) {
+          if (!isValidContributionInput({ amount, date })) {
             showToast(
               "Isi nominal dan tanggal kontribusi dengan benar.",
               "error",
@@ -3242,24 +3023,7 @@
             "[data-contribution-action]",
           )?.dataset.contributionAction;
           if (goalAction === "edit") {
-            document.getElementById("goal-edit-id").value = goalId;
-            document.getElementById("goal-name").value = goal.title || "";
-            document.getElementById("goal-target").value =
-              Number(goal.targetAmount) || "";
-            document.getElementById("goal-deadline").value =
-              goal.deadline || "";
-            document.getElementById("goal-note").value = goal.note || "";
-            document.getElementById("goal-form-heading").textContent =
-              "Edit target tabungan";
-            document.getElementById("goal-submit").innerHTML =
-              '<i class="fa-solid fa-floppy-disk"></i> Simpan perubahan';
-            document
-              .getElementById("goal-cancel-edit")
-              .classList.remove("hide");
-            document
-              .getElementById("goal-form")
-              .scrollIntoView({ behavior: "smooth", block: "center" });
-            document.getElementById("goal-name").focus();
+            fillGoalFormForEdit({ goal, goalId, documentRef: document });
             return;
           }
           if (goalAction === "contribute") {

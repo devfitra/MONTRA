@@ -76,3 +76,21 @@ export function renderGoals({
     list.appendChild(card);
   });
 }
+
+export function fillGoalFormForEdit({ goal, goalId, documentRef = document }) {
+  documentRef.getElementById("goal-edit-id").value = goalId;
+  documentRef.getElementById("goal-name").value = goal.title || "";
+  documentRef.getElementById("goal-target").value =
+    Number(goal.targetAmount) || "";
+  documentRef.getElementById("goal-deadline").value = goal.deadline || "";
+  documentRef.getElementById("goal-note").value = goal.note || "";
+  documentRef.getElementById("goal-form-heading").textContent =
+    "Edit target tabungan";
+  documentRef.getElementById("goal-submit").innerHTML =
+    '<i class="fa-solid fa-floppy-disk"></i> Simpan perubahan';
+  documentRef.getElementById("goal-cancel-edit").classList.remove("hide");
+  documentRef
+    .getElementById("goal-form")
+    .scrollIntoView({ behavior: "smooth", block: "center" });
+  documentRef.getElementById("goal-name").focus();
+}

@@ -13,21 +13,6 @@ export function formatRupiah(amount) {
   }).format(amount);
 }
 
-// Format angka Rupiah untuk sumbu grafik
-export function axisRupiah(value) {
-  const number = Number(value) || 0;
-
-  if (Math.abs(number) >= 1000000) {
-    return `Rp${(number / 1000000).toFixed(1)}jt`;
-  }
-
-  if (Math.abs(number) >= 1000) {
-    return `Rp${(number / 1000).toFixed(0)}rb`;
-  }
-
-  return `Rp${number}`;
-}
-
 // Mencegah karakter HTML berbahaya ditampilkan sebagai markup
 export function esc(value) {
   return String(value ?? "").replace(
