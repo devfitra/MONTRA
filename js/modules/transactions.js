@@ -191,6 +191,7 @@ export function renderPagination({
   // Prev Button
   const prevBtn = document.createElement("button");
   prevBtn.type = "button";
+  prevBtn.setAttribute("aria-label", "Halaman sebelumnya");
   prevBtn.disabled = currentPage === 1;
   prevBtn.className =
     "p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-white disabled:opacity-40 disabled:hover:bg-transparent transition text-xs";
@@ -212,6 +213,12 @@ export function renderPagination({
         ? "w-8 h-8 rounded-lg bg-blue-600 text-white font-semibold text-xs transition"
         : "w-8 h-8 rounded-lg border border-slate-200 text-slate-600 hover:bg-white font-semibold text-xs transition";
     pageBtn.textContent = i;
+    pageBtn.setAttribute("aria-label", `Halaman ${i}`);
+
+    if (i === currentPage) {
+      pageBtn.setAttribute("aria-current", "page");
+    }
+
     pageBtn.onclick = () => {
       setCurrentPage(i);
       renderData();
@@ -222,6 +229,7 @@ export function renderPagination({
   // Next Button
   const nextBtn = document.createElement("button");
   nextBtn.type = "button";
+  nextBtn.setAttribute("aria-label", "Halaman berikutnya");
   nextBtn.disabled = currentPage === totalPages;
   nextBtn.className =
     "p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-white disabled:opacity-40 disabled:hover:bg-transparent transition text-xs";

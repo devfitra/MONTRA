@@ -6,6 +6,7 @@ export function renderGoals({
   getGoalSaved,
   formatRupiah,
   formatGoalDate,
+  todayISO,
   esc,
 }) {
   const { list, totalTarget: totalTargetElement, totalProgress, count, empty } =
@@ -34,6 +35,15 @@ export function renderGoals({
     const target = Math.max(0, Number(goal.targetAmount) || 0);
     const pct = target > 0 ? (saved / target) * 100 : 0;
     const remaining = Math.max(0, target - saved);
+    const achieved = target > 0 && saved >= target;
+    const overdue = !achieved && !!goal.deadline && goal.deadline < todayISO;
+    const goalStatus = achieved ? "achieved" : overdue ? "overdue" : "active";
+    const statusBadge =
+      goalStatus === "overdue"
+        ? '<span class="goal-status goal-status-overdue">Terlambat</span>'
+        : goalStatus === "achieved"
+          ? '<span class="goal-status goal-status-achieved">Tercapai</span>'
+          : "";
     const contributions = goalContributions[goal.id] || [];
     const card = documentRef.createElement("article");
     card.className = "goal-card";
@@ -52,7 +62,7 @@ export function renderGoals({
             </div>
             <div class="goal-progress-track"><i style="width:${Math.min(pct, 100)}%"></i></div>
             <div class="goal-progress-meta"><span>${Math.round(pct)}% tercapai</span><span>${remaining ? `Sisa ${formatRupiah(remaining)}` : "Target tercapai"}</span></div>
-            <div class="goal-card-footer"><span><i class="fa-regular fa-calendar"></i> ${formatGoalDate(goal.deadline)}</span><button type="button" data-goal-action="contribute"><i class="fa-solid fa-plus"></i> Tambah tabungan</button></div>
+            <div class="goal-card-footer"><span><i class="fa-regular fa-calendar"></i> ${formatGoalDate(goal.deadline)}${statusBadge}</span><button type="button" data-goal-action="contribute"><i class="fa-solid fa-plus"></i> Tambah tabungan</button></div>
             <div class="goal-contributions">
               <div class="goal-contributions-head"><b>Kontribusi terbaru</b><span>${contributions.length} catatan</span></div>
               ${

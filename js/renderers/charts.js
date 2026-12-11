@@ -89,6 +89,7 @@ export function updateExpenseChart({
 export function updateHistoryBarChart({
   canvas,
   transactions,
+  emptyChartElement,
   ChartCtor,
   getChartInstance,
   setChartInstance,
@@ -117,6 +118,20 @@ export function updateHistoryBarChart({
   const box = ctx.parentElement;
   const narrow = (box?.clientWidth || 600) < 520;
   if (box) box.style.height = Math.max(280, labels.length * 52 + 70) + "px";
+
+  if (labels.length === 0) {
+    emptyChartElement?.classList.remove("hide");
+
+    const emptyInstance = getChartInstance();
+    if (emptyInstance) {
+      emptyInstance.destroy();
+      setChartInstance(null);
+    }
+
+    return;
+  }
+
+  emptyChartElement?.classList.add("hide");
 
   const chartInstance = getChartInstance();
   if (chartInstance) {
